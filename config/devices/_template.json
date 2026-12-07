@@ -1,0 +1,17 @@
+{
+  "device": "MODEL_NAME",
+  "name_zh": "机型中文名",
+  "name_en": "Device English Name",
+  "android": 14,
+  "sensorMaxRange": 4095.9,
+  "system_curve": {
+    "lux": [0, 10, 50, 100, 220, 420, 1500, 3000, 5000],
+    "brightness": [10, 60, 96, 118, 127, 145, 159, 199, 255]
+  },
+  "recommended_curve": {
+    "lux": [0, 10, 50, 100, 220, 420, 1500, 3000],
+    "brightness": [10, 60, 96, 118, 145, 175, 200, 240]
+  },
+  "notes_zh": "填写该机型的亮度特性与建议",
+  "notes_en": "Describe brightness characteristics and recommendations"
+}
