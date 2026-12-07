@@ -1,0 +1,19 @@
+{
+  "device": "NX769J",
+  "name_zh": "红魔 9 Pro",
+  "name_en": "RedMagic 9 Pro",
+  "android": 14,
+  "sensorMaxRange": 4095.9,
+  "sensor": "stk_stk3a7x",
+  "system_curve": {
+    "lux": [0, 10, 50, 100, 220, 420, 1500, 3000, 5000],
+    "brightness": [10, 60, 96, 118, 127, 145, 159, 199, 255]
+  },
+  "nits_map": {
+    "note_zh": "原厂 displayconfig 53 点校准表，满值 255 档 ≈ 549.2 nits",
+    "note_en": "Stock displayconfig 53-point calibration, 255 steps ~ 549.2 nits"
+  },
+  "verified": true,
+  "notes_zh": "原厂曲线在 220~1500 lux 区间极平（127/145 档），室内偏暗。建议高段抬升。screen_auto_brightness_adj 在该 ROM 上无效。",
+  "notes_en": "Stock curve is very flat between 220-1500 lux (127/145 steps), too dim indoors. Recommend raising the high range. screen_auto_brightness_adj has no effect on this ROM."
+}
