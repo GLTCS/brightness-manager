@@ -1,0 +1,8 @@
+{
+  "versionCode": 17,
+  "versionName": "3.4",
+  "minSupported": 1,
+  "notes_zh": "3.4：增量模式纵轴改为 -50~+255；默认归零水平线；拖动点整条平移，长按 1 秒后单点编辑；新增撤销/重做；横轴自动适配；设置页显示设备与权限状态。",
+  "notes_en": "3.4: delta mode axis -50..+255; default flat zero line; drag moves whole curve, hold 1s for single point; added undo/redo; adaptive X axis; settings shows device and permission status.",
+  "url": "https://github.com/GLTCS/brightness-manager/releases"
+}
