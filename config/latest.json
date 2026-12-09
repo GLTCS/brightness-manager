@@ -1,8 +1,8 @@
 {
-  "versionCode": 17,
-  "versionName": "3.4",
+  "versionCode": 52,
+  "versionName": "7.2",
   "minSupported": 1,
-  "notes_zh": "3.4：增量模式纵轴改为 -50~+255；默认归零水平线；拖动点整条平移，长按 1 秒后单点编辑；新增撤销/重做；横轴自动适配；设置页显示设备与权限状态。",
-  "notes_en": "3.4: delta mode axis -50..+255; default flat zero line; drag moves whole curve, hold 1s for single point; added undo/redo; adaptive X axis; settings shows device and permission status.",
+  "notes_zh": "7.2：偏移模式新增「原生亮度」线（未偏移时系统会给的亮度）；基准刻度改名偏移度数、系统实际改名当前亮度；曲线模式已保存改用样条插值；图例移至手柄下方并加「图例:」前缀；量程与刻度按钮移入设置页；三个采光选项移入设置「采样」分区；保存按钮无修改时禁用；新增应用图标。",
+  "notes_en": "7.2: delta mode adds a native-brightness line; renamed labels; saved curve now uses spline interpolation; legend moved under the slider; range/scale buttons moved into Settings; sampling options moved into Settings; save button disabled when nothing changed; new launcher icon.",
   "url": "https://github.com/GLTCS/brightness-manager/releases"
 }
