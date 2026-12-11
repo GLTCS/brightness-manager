@@ -1,0 +1,5 @@
+#!/system/bin/sh
+RT=/data/user/0/app.operit/files/android-runtime/arm64-v8a
+export PROOT_TMP_DIR=$RT/tmp
+export PROOT_NO_SECCOMP=1
+exec $RT/proot -0 -r $RT/rootfs -b /proc -b /dev -b /sys -b /dev/pts -b /sdcard -b /storage -b /data/local/tmp:/data/local/tmp -w / /bin/bash -c 'export PATH=/usr/local/bin:/usr/bin:/bin; export HOME=/root; exec "$@"' sh "$@"
