@@ -1,8 +1,8 @@
 {
-  "versionCode": 52,
-  "versionName": "7.2",
+  "versionCode": 69,
+  "versionName": "8.9",
   "minSupported": 1,
-  "notes_zh": "7.2：偏移模式新增「原生亮度」线（未偏移时系统会给的亮度）；基准刻度改名偏移度数、系统实际改名当前亮度；曲线模式已保存改用样条插值；图例移至手柄下方并加「图例:」前缀；量程与刻度按钮移入设置页；三个采光选项移入设置「采样」分区；保存按钮无修改时禁用；新增应用图标。",
-  "notes_en": "7.2: delta mode adds a native-brightness line; renamed labels; saved curve now uses spline interpolation; legend moved under the slider; range/scale buttons moved into Settings; sampling options moved into Settings; save button disabled when nothing changed; new launcher icon.",
+  "notes_zh": "8.9：偏移模式下「已偏移度数 / 原机亮度 / 预期亮度」三条基准线改为沿各自函数走曲线，不再是水平直线；拖动编辑线时预期亮度实时跟随变形；蓝色预期线标签贴曲线高度。重置按钮改用 ↺ 字符，与左右两个按钮同字体同尺寸。",
+  "notes_en": "8.9: delta mode baseline lines (saved delta / native / expected) now follow their own curves instead of flat horizontal lines; the expected line deforms live while dragging; the reset button now uses a ↺ glyph matching the undo and redo buttons.",
   "url": "https://github.com/GLTCS/brightness-manager/releases"
 }
