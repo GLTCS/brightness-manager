@@ -1,8 +1,8 @@
 {
-  "versionCode": 71,
-  "versionName": "9.1",
+  "versionCode": 72,
+  "versionName": "9.2",
   "minSupported": 1,
-  "notes_zh": "9.1：修复方案弹窗叠窗问题（保存或删除后不再弹出新窗口，改为就地刷新列表，关闭后不会残留旧窗）。偏移模式的「已偏移度数 / 原机亮度」标签改为与曲线模式一致的样式：细横线加斜引线连到曲线上，且不再显示前面的数值。",
-  "notes_en": "9.1: fixes stacked dialogs in the profiles sheet (saving or deleting now refreshes the list in place instead of opening a new window, and no stale dialog remains after closing). The delta-mode labels now match curve-mode style: a thin underline plus a leader line to the curve, with no numeric prefix.",
+  "notes_zh": "9.2：偏移模式的「预期亮度」标签也改为只写名字，配细横线与斜引线指到青线上，不再带数值，与「已偏移度数 / 原机亮度」两条保持同一套样式。",
+  "notes_en": "9.2: the delta-mode expected-brightness label now also shows only its name with a thin underline and a leader line pointing at the cyan curve, matching the other two labels, with no numeric prefix.",
   "url": "https://github.com/GLTCS/brightness-manager/releases"
 }

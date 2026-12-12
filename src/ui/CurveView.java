@@ -1182,19 +1182,18 @@ public class CurveView extends View {
             if (vy < padT + 11 * dp) vy = y + 13 * dp;
             c.drawText(vs, vx, vy, yl);
 
-            // 预期线右端标签（青色，放在黄色标签上方一行，避免叠字）
+            // 预期亮度标签：与另外两条一致，只写名字 + 细横线 + 斜引线，不带数值。
+            // 锚点取「当前环境光」在青线上的那个点，标签横向错开避免与黄色标签叠字。
             if (delta && expectBright >= 0f) {
-                Paint el = new Paint(Paint.ANTI_ALIAS_FLAG);
-                el.setColor(0xFF4FD1C5);
-                el.setTextSize(pText.getTextSize());
-                el.setTypeface(pText.getTypeface());
-                String es = fmt(clamp01to255(expectBright)) + " 预期亮度";
-                float ew = el.measureText(es);
-                float ex2 = padL + plotW - ew - 2 * dp;
-                float ey2 = Y(clamp01to255(expectBright)) - 5 * dp;
-                if (Math.abs(ey2 - vy) < 14 * dp) ey2 = vy - 15 * dp;   // 太近就再往上一行
-                if (ey2 < padT + 11 * dp) ey2 = Y(clamp01to255(expectBright)) + 13 * dp;
-                c.drawText(es, ex2, ey2, el);
+                float eY = Y(clamp01to255(expectBright));
+                float eX = X(curLux);
+                float eCx = eX + (eX < padL + plotW * 0.5f ? 64 * dp : -64 * dp);
+                if (eCx < padL + 50 * dp) eCx = padL + 50 * dp;
+                if (eCx > padL + plotW - 50 * dp) eCx = padL + plotW - 50 * dp;
+                drawTagsWithLeader(c, new String[]{"预期亮度"},
+                        new float[]{eY}, new int[]{0xFF4FD1C5},
+                        new float[]{eCx}, new boolean[]{true},
+                        new float[][]{{eX, eY}});
             }
         }
 
