@@ -1149,8 +1149,33 @@ public class CurveActivity extends Activity implements CurveView.Listener, Senso
         return "";
     }
 
-    /** 方案管理弹窗 */
+    /** 当前打开的方案弹窗；非空时禁止再开新的，避免叠窗 */
+    private android.app.AlertDialog profileDialog = null;
+
+    /** 内容变化后就地替换弹窗内容，不关窗也不开新窗（避免叠窗与闪烁） */
+    private void refreshProfileDialog() {
+        if (profileDialog == null || !profileDialog.isShowing()) {
+            profileDialog = null;
+            showProfiles();
+            return;
+        }
+        profileDialog.setView(buildProfileContent());
+    }
+
+    /** 方案管理弹窗入口：已经在显示就直接返回，不叠窗 */
     private void showProfiles() {
+        if (profileDialog != null && profileDialog.isShowing()) return;
+        android.app.AlertDialog.Builder b = new android.app.AlertDialog.Builder(this);
+        b.setTitle("方案管理");
+        b.setView(buildProfileContent());
+        b.setNegativeButton("关闭", new DialogInterface.OnClickListener() {
+            public void onClick(DialogInterface d, int w) { profileDialog = null; }
+        });
+        profileDialog = b.show();
+    }
+
+    /** 构建方案列表内容（每次调用重新读文件，保证与磁盘一致） */
+    private LinearLayout buildProfileContent() {
         final LinearLayout box = new LinearLayout(this);
         box.setOrientation(LinearLayout.VERTICAL);
         box.setPadding(dp(18), dp(12), dp(18), dp(6));
@@ -1202,11 +1227,7 @@ public class CurveActivity extends Activity implements CurveView.Listener, Senso
             box.addView(row, rlp);
         }
 
-        android.app.AlertDialog.Builder b = new android.app.AlertDialog.Builder(this);
-        b.setTitle("方案管理");
-        b.setView(box);
-        b.setNegativeButton("关闭", null);
-        b.show();
+        return box;
     }
 
     private Button smallBtn(String text, View.OnClickListener l) {
@@ -1237,8 +1258,7 @@ public class CurveActivity extends Activity implements CurveView.Listener, Senso
                 if (nm.length() == 0) { toastTop("名字不能为空"); return; }
                 if (nm.length() > 16) nm = nm.substring(0, 16);
                 saveProfileTo(slot, nm);
-                toast("重启界面后标题处会显示方案名");
-                showProfiles();
+                refreshProfileDialog();
             }
         });
         b.setNegativeButton("取消", null);
@@ -1252,7 +1272,7 @@ public class CurveActivity extends Activity implements CurveView.Listener, Senso
                 .setPositiveButton("删除", new DialogInterface.OnClickListener() {
                     public void onClick(DialogInterface d, int w) {
                         deleteProfile(slot);
-                        showProfiles();
+                        refreshProfileDialog();
                     }
                 })
                 .setNegativeButton("取消", null)

@@ -1016,12 +1016,19 @@ public class CurveView extends View {
             float tl2 = (float) Math.pow(10, bllo + (blhi - bllo) * 0.6);
             if (tl2 < blo) tl2 = blo;
             if (tl2 > bhi) tl2 = bhi;
-            String s1 = fmt(deltaAt(tl2)) + " 已偏移度数";
-            String s2 = fmt(sysEval(tl2)) + " 原机亮度";
-            drawTags(c, new String[]{s1, s2},
-                    new float[]{Y(deltaAt(tl2)), Y(sysEval(tl2))},
-                    new int[]{0xFF8C6BFF, 0xFF7A8699}, X(tl2),
-                    new boolean[]{true, false});
+            // 与曲线模式一致：只写名字不写数值，用细横线 + 斜引线连到曲线上
+            float yDl = Y(deltaAt(tl2)), ySy = Y(sysEval(tl2));
+            float ax2 = X(tl2);
+            boolean dAbove = yDl <= ySy;
+            float off2 = 40 * dp;
+            float xl2 = Math.max(padL + 34 * dp, ax2 - off2);
+            float xr2 = Math.min(padL + plotW - 34 * dp, ax2 + off2);
+            drawTagsWithLeader(c, new String[]{"已偏移度数", "原机亮度"},
+                    new float[]{yDl, ySy},
+                    new int[]{0xFF8C6BFF, 0xFF7A8699},
+                    new float[]{xl2, xr2},
+                    new boolean[]{dAbove, !dAbove},
+                    new float[][]{{ax2, yDl}, {ax2, ySy}});
         } else if (hasSavedDelta()) {
             // 配置里存的是偏移：曲线模式的「已保存」= 原生曲线 + 偏移
             // 这条才是「当前正在生效」的曲线，必然与原生相差一个偏移量
