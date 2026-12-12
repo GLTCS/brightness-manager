@@ -1012,23 +1012,46 @@ public class CurveView extends View {
             c.drawPath(pD, pBase);
             c.drawPath(pE, pEp);
 
-            // 标签：贴在各自曲线 0.6 处，数值取该处曲线值
-            float tl2 = (float) Math.pow(10, bllo + (blhi - bllo) * 0.6);
+            // 标签：三条统一排在图的中部区域，锚点都取中点 lux，
+            // 只写名字不写数值，用细横线 + 斜引线连到各自曲线
+            float tl2 = (float) Math.pow(10, bllo + (blhi - bllo) * 0.5);
             if (tl2 < blo) tl2 = blo;
             if (tl2 > bhi) tl2 = bhi;
-            // 与曲线模式一致：只写名字不写数值，用细横线 + 斜引线连到曲线上
-            float yDl = Y(deltaAt(tl2)), ySy = Y(sysEval(tl2));
             float ax2 = X(tl2);
-            boolean dAbove = yDl <= ySy;
-            float off2 = 40 * dp;
-            float xl2 = Math.max(padL + 34 * dp, ax2 - off2);
-            float xr2 = Math.min(padL + plotW - 34 * dp, ax2 + off2);
-            drawTagsWithLeader(c, new String[]{"已偏移度数", "原机亮度"},
-                    new float[]{yDl, ySy},
-                    new int[]{0xFF8C6BFF, 0xFF7A8699},
-                    new float[]{xl2, xr2},
-                    new boolean[]{dAbove, !dAbove},
-                    new float[][]{{ax2, yDl}, {ax2, ySy}});
+            float yDl = Y(deltaAt(tl2));
+            float ySy = Y(sysEval(tl2));
+            float yEx = Y(clamp01to255(sysEval(tl2) + evalCurve(tl2)));
+            float midC = padL + plotW * 0.5f;
+            // 「已偏移度数 / 原机亮度」固定排在图的中部；「预期亮度」跟着选中的编辑点走，
+            // 锚点落在该编辑点的 lux 位置（纵轴取该 lux 处的预期值），并带数值前缀。
+            float selLux = -1f;
+            if (sel >= 0 && sel < xs.length) selLux = xs[sel];
+            if (selLux < blo) selLux = -1f;      // 选中点在可视范围外就不画预期标签
+            if (selLux > bhi) selLux = -1f;
+
+            if (selLux > 0f) {
+                float sX = X(selLux);
+                float sExp = clamp01to255(sysEval(selLux) + evalCurve(selLux));
+                float sY = Y(sExp);
+                String es = fmt(sExp) + " 预期亮度";
+                float eCx = sX + (sX < padL + plotW * 0.5f ? 70 * dp : -70 * dp);
+                if (eCx < padL + 50 * dp) eCx = padL + 50 * dp;
+                if (eCx > padL + plotW - 50 * dp) eCx = padL + plotW - 50 * dp;
+                drawTagsWithLeader(c, new String[]{"已偏移度数", "原机亮度", es},
+                        new float[]{yDl, ySy, sY},
+                        new int[]{0xFF8C6BFF, 0xFF7A8699, 0xFF4FD1C5},
+                        new float[]{midC - 62 * dp, midC + 4 * dp, eCx},
+                        new boolean[]{yDl <= ySy, ySy < yDl, sY <= ySy},
+                        new float[][]{{ax2, yDl}, {ax2, ySy}, {sX, sY}});
+            } else {
+                // 没有选中点时，预期亮度仍列在中部区域（不带数值，避免与别处数值冲突）
+                drawTagsWithLeader(c, new String[]{"已偏移度数", "原机亮度", "预期亮度"},
+                        new float[]{yDl, ySy, yEx},
+                        new int[]{0xFF8C6BFF, 0xFF7A8699, 0xFF4FD1C5},
+                        new float[]{midC - 62 * dp, midC + 4 * dp, midC + 76 * dp},
+                        new boolean[]{yDl <= ySy, ySy < yDl, yEx <= ySy},
+                        new float[][]{{ax2, yDl}, {ax2, ySy}, {ax2, yEx}});
+            }
         } else if (hasSavedDelta()) {
             // 配置里存的是偏移：曲线模式的「已保存」= 原生曲线 + 偏移
             // 这条才是「当前正在生效」的曲线，必然与原生相差一个偏移量
@@ -1182,19 +1205,6 @@ public class CurveView extends View {
             if (vy < padT + 11 * dp) vy = y + 13 * dp;
             c.drawText(vs, vx, vy, yl);
 
-            // 预期亮度标签：与另外两条一致，只写名字 + 细横线 + 斜引线，不带数值。
-            // 锚点取「当前环境光」在青线上的那个点，标签横向错开避免与黄色标签叠字。
-            if (delta && expectBright >= 0f) {
-                float eY = Y(clamp01to255(expectBright));
-                float eX = X(curLux);
-                float eCx = eX + (eX < padL + plotW * 0.5f ? 64 * dp : -64 * dp);
-                if (eCx < padL + 50 * dp) eCx = padL + 50 * dp;
-                if (eCx > padL + plotW - 50 * dp) eCx = padL + plotW - 50 * dp;
-                drawTagsWithLeader(c, new String[]{"预期亮度"},
-                        new float[]{eY}, new int[]{0xFF4FD1C5},
-                        new float[]{eCx}, new boolean[]{true},
-                        new float[][]{{eX, eY}});
-            }
         }
 
         // 偏移模式：图上部两行处的厚重数字（只显示 +增量 → 预期亮度）

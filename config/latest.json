@@ -1,8 +1,8 @@
 {
-  "versionCode": 72,
-  "versionName": "9.2",
+  "versionCode": 73,
+  "versionName": "9.3",
   "minSupported": 1,
-  "notes_zh": "9.2：偏移模式的「预期亮度」标签也改为只写名字，配细横线与斜引线指到青线上，不再带数值，与「已偏移度数 / 原机亮度」两条保持同一套样式。",
-  "notes_en": "9.2: the delta-mode expected-brightness label now also shows only its name with a thin underline and a leader line pointing at the cyan curve, matching the other two labels, with no numeric prefix.",
+  "notes_zh": "9.3：偏移模式三条标签统一排到图中部区域。「预期亮度」改为跟随当前选中的编辑点对齐（横向对在该点的 lux，纵向取该点预期值），并恢复数值前缀，如「196 预期亮度」；未选中点时仍列在中部且不带数值。",
+  "notes_en": "9.3: all three delta-mode labels now sit in the middle band. The expected-brightness label follows the currently selected edit point (aligned to that point's lux and expected value) and shows its number again, e.g. 196 预期亮度; without a selection it stays in the middle band without a number.",
   "url": "https://github.com/GLTCS/brightness-manager/releases"
 }
