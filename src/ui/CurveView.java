@@ -1012,45 +1012,54 @@ public class CurveView extends View {
             c.drawPath(pD, pBase);
             c.drawPath(pE, pEp);
 
-            // 标签：三条统一排在图的中部区域，锚点都取中点 lux，
-            // 只写名字不写数值，用细横线 + 斜引线连到各自曲线
-            float tl2 = (float) Math.pow(10, bllo + (blhi - bllo) * 0.5);
+            // 【已偏移度数 / 原机亮度】位置保持原样：锚在图横向 0.6 处，标签在锚点左右各 40dp。
+            // 这两个标签本次不动。
+            float tl2 = (float) Math.pow(10, bllo + (blhi - bllo) * 0.6);
             if (tl2 < blo) tl2 = blo;
             if (tl2 > bhi) tl2 = bhi;
             float ax2 = X(tl2);
             float yDl = Y(deltaAt(tl2));
             float ySy = Y(sysEval(tl2));
-            float yEx = Y(clamp01to255(sysEval(tl2) + evalCurve(tl2)));
-            float midC = padL + plotW * 0.5f;
-            // 「已偏移度数 / 原机亮度」固定排在图的中部；「预期亮度」跟着选中的编辑点走，
-            // 锚点落在该编辑点的 lux 位置（纵轴取该 lux 处的预期值），并带数值前缀。
-            float selLux = -1f;
-            if (sel >= 0 && sel < xs.length) selLux = xs[sel];
-            if (selLux < blo) selLux = -1f;      // 选中点在可视范围外就不画预期标签
-            if (selLux > bhi) selLux = -1f;
+            float xl2 = Math.max(padL + 34 * dp, ax2 - 40 * dp);
+            float xr2 = Math.min(padL + plotW - 34 * dp, ax2 + 40 * dp);
+            drawTagsWithLeader(c, new String[]{"已偏移度数", "原机亮度"},
+                    new float[]{yDl, ySy},
+                    new int[]{0xFF8C6BFF, 0xFF7A8699},
+                    new float[]{xl2, xr2},
+                    new boolean[]{yDl <= ySy, !(yDl <= ySy)},
+                    new float[][]{{ax2, yDl}, {ax2, ySy}});
 
-            if (selLux > 0f) {
-                float sX = X(selLux);
-                float sExp = clamp01to255(sysEval(selLux) + evalCurve(selLux));
-                float sY = Y(sExp);
-                String es = fmt(sExp) + " 预期亮度";
-                float eCx = sX + (sX < padL + plotW * 0.5f ? 70 * dp : -70 * dp);
-                if (eCx < padL + 50 * dp) eCx = padL + 50 * dp;
-                if (eCx > padL + plotW - 50 * dp) eCx = padL + plotW - 50 * dp;
-                drawTagsWithLeader(c, new String[]{"已偏移度数", "原机亮度", es},
-                        new float[]{yDl, ySy, sY},
-                        new int[]{0xFF8C6BFF, 0xFF7A8699, 0xFF4FD1C5},
-                        new float[]{midC - 62 * dp, midC + 4 * dp, eCx},
-                        new boolean[]{yDl <= ySy, ySy < yDl, sY <= ySy},
-                        new float[][]{{ax2, yDl}, {ax2, ySy}, {sX, sY}});
-            } else {
-                // 没有选中点时，预期亮度仍列在中部区域（不带数值，避免与别处数值冲突）
-                drawTagsWithLeader(c, new String[]{"已偏移度数", "原机亮度", "预期亮度"},
-                        new float[]{yDl, ySy, yEx},
-                        new int[]{0xFF8C6BFF, 0xFF7A8699, 0xFF4FD1C5},
-                        new float[]{midC - 62 * dp, midC + 4 * dp, midC + 76 * dp},
-                        new boolean[]{yDl <= ySy, ySy < yDl, yEx <= ySy},
-                        new float[][]{{ax2, yDl}, {ax2, ySy}, {ax2, yEx}});
+            // 【预期亮度】单独处理：不跟黄线（当前环境光）走，而是跟着当前选中的编辑点。
+            //   锚点 = (该编辑点的 lux, 该 lux 处的预期值)  -> 引线自然对齐该点的纵向位置；
+            //   文字 = "196 预期亮度"（带数值）；
+            //   未选中任何点时，落在图横向 0.55 处，文字不带数值。
+            {
+                float eLux;
+                float eVal;
+                boolean hasSel = (sel >= 0 && sel < xs.length
+                        && xs[sel] >= blo && xs[sel] <= bhi);
+                if (hasSel) {
+                    eLux = xs[sel];
+                    eVal = clamp01to255(sysEval(eLux) + evalCurve(eLux));
+                } else {
+                    eLux = (float) Math.pow(10, bllo + (blhi - bllo) * 0.55);
+                    if (eLux < blo) eLux = blo;
+                    if (eLux > bhi) eLux = bhi;
+                    eVal = clamp01to255(sysEval(eLux) + evalCurve(eLux));
+                }
+                float eX = X(eLux);
+                float eY = Y(eVal);
+                String es = hasSel ? (fmt(eVal) + " 预期亮度") : "预期亮度";
+                // 横向避开锚点正上方（蓝点就在那里），靠边时反向偏
+                float eCx = eX + (eX < padL + plotW * 0.5f ? 62 * dp : -62 * dp);
+                if (eCx < padL + 52 * dp) eCx = padL + 52 * dp;
+                if (eCx > padL + plotW - 52 * dp) eCx = padL + plotW - 52 * dp;
+                drawTagsWithLeader(c, new String[]{es},
+                        new float[]{eY},
+                        new int[]{0xFF4FD1C5},
+                        new float[]{eCx},
+                        new boolean[]{true},
+                        new float[][]{{eX, eY}});
             }
         } else if (hasSavedDelta()) {
             // 配置里存的是偏移：曲线模式的「已保存」= 原生曲线 + 偏移

@@ -1151,15 +1151,18 @@ public class CurveActivity extends Activity implements CurveView.Listener, Senso
 
     /** 当前打开的方案弹窗；非空时禁止再开新的，避免叠窗 */
     private android.app.AlertDialog profileDialog = null;
+    /** 弹窗里的常驻容器，刷新时只换它的子 View */
+    private LinearLayout profileHost = null;
 
     /** 内容变化后就地替换弹窗内容，不关窗也不开新窗（避免叠窗与闪烁） */
     private void refreshProfileDialog() {
-        if (profileDialog == null || !profileDialog.isShowing()) {
+        if (profileDialog == null || !profileDialog.isShowing() || profileHost == null) {
             profileDialog = null;
+            profileHost = null;
             showProfiles();
             return;
         }
-        profileDialog.setView(buildProfileContent());
+        fillProfileContent(profileHost);
     }
 
     /** 方案管理弹窗入口：已经在显示就直接返回，不叠窗 */
@@ -1167,16 +1170,26 @@ public class CurveActivity extends Activity implements CurveView.Listener, Senso
         if (profileDialog != null && profileDialog.isShowing()) return;
         android.app.AlertDialog.Builder b = new android.app.AlertDialog.Builder(this);
         b.setTitle("方案管理");
-        b.setView(buildProfileContent());
+        profileHost = new LinearLayout(this);
+        profileHost.setOrientation(LinearLayout.VERTICAL);
+        fillProfileContent(profileHost);
+        b.setView(profileHost);
         b.setNegativeButton("关闭", new DialogInterface.OnClickListener() {
-            public void onClick(DialogInterface d, int w) { profileDialog = null; }
+            public void onClick(DialogInterface d, int w) { profileDialog = null; profileHost = null; }
         });
         profileDialog = b.show();
     }
 
     /** 构建方案列表内容（每次调用重新读文件，保证与磁盘一致） */
     private LinearLayout buildProfileContent() {
-        final LinearLayout box = new LinearLayout(this);
+        LinearLayout box = new LinearLayout(this);
+        fillProfileContent(box);
+        return box;
+    }
+
+    /** 把方案列表填充进给定容器；先清空，用于弹窗就地刷新（setView 对已显示的弹窗无效） */
+    private void fillProfileContent(LinearLayout box) {
+        box.removeAllViews();
         box.setOrientation(LinearLayout.VERTICAL);
         box.setPadding(dp(18), dp(12), dp(18), dp(6));
 
@@ -1226,8 +1239,6 @@ public class CurveActivity extends Activity implements CurveView.Listener, Senso
             }
             box.addView(row, rlp);
         }
-
-        return box;
     }
 
     private Button smallBtn(String text, View.OnClickListener l) {

@@ -1,8 +1,11 @@
 {
-  "versionCode": 73,
-  "versionName": "9.3",
-  "minSupported": 1,
-  "notes_zh": "9.3：偏移模式三条标签统一排到图中部区域。「预期亮度」改为跟随当前选中的编辑点对齐（横向对在该点的 lux，纵向取该点预期值），并恢复数值前缀，如「196 预期亮度」；未选中点时仍列在中部且不带数值。",
-  "notes_en": "9.3: all three delta-mode labels now sit in the middle band. The expected-brightness label follows the currently selected edit point (aligned to that point's lux and expected value) and shows its number again, e.g. 196 预期亮度; without a selection it stays in the middle band without a number.",
-  "url": "https://github.com/GLTCS/brightness-manager/releases"
+  "versionCode": 75,
+  "versionName": "9.5",
+  "apk": "apk/BrightnessManager-9.5.apk",
+  "md5": "89968bd2794bc145bfd2199cb0748ed7",
+  "size": 176997,
+  "date": "2026-12-12",
+  "notes": "修复方案管理弹窗保存/删除后列表不刷新：AlertDialog 已显示时 setView 无效，改为常驻容器 + removeAllViews 就地重建",
+  "repo": "https://github.com/GLTCS/brightness-manager",
+  "releases": "https://github.com/GLTCS/brightness-manager/releases"
 }
