@@ -1,8 +1,8 @@
 {
-  "versionCode": 69,
-  "versionName": "8.9",
+  "versionCode": 70,
+  "versionName": "9.0",
   "minSupported": 1,
-  "notes_zh": "8.9：偏移模式下「已偏移度数 / 原机亮度 / 预期亮度」三条基准线改为沿各自函数走曲线，不再是水平直线；拖动编辑线时预期亮度实时跟随变形；蓝色预期线标签贴曲线高度。重置按钮改用 ↺ 字符，与左右两个按钮同字体同尺寸。",
-  "notes_en": "8.9: delta mode baseline lines (saved delta / native / expected) now follow their own curves instead of flat horizontal lines; the expected line deforms live while dragging; the reset button now uses a ↺ glyph matching the undo and redo buttons.",
+  "notes_zh": "9.0：偏移模式新增「一键拉直」按钮（四个状态按钮最左，曲线模式下隐藏），点一下把编辑线拉成水平直线，取值是最长平段的均值。新增「方案」按钮，最多保存 5 套方案，可保存/载入/删除，载入后立即写入系统生效。标题旁原来显示模式名，现在优先显示当前方案名。",
+  "notes_en": "9.0: delta mode adds a one-tap flatten button (leftmost of the four state buttons, hidden in curve mode) that turns the edit line into a horizontal line using the mean of the longest flat run. Adds a Profiles button with 5 slots supporting save/load/delete, applied instantly on load. The title now shows the active profile name instead of the mode name when one is set.",
   "url": "https://github.com/GLTCS/brightness-manager/releases"
 }

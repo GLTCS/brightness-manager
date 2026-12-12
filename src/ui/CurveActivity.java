@@ -61,7 +61,11 @@ public class CurveActivity extends Activity implements CurveView.Listener, Senso
     private TextView btnHelp;
     private Button btnMode, btnSave, btnReset;
     private View dotUpdate;
-    private View btnUndo, btnRedo, btnOrigin;
+    private View btnUndo, btnRedo, btnOrigin, btnFlat;
+    /** 当前激活的方案名（空 = 未使用方案，标题区回退显示模式名） */
+    private String activeProfile = "";
+    /** 方案槽数量 */
+    private static final int PROFILE_SLOTS = 5;
     private TextView tvFormula;
     private RangeSlider slider;
     private boolean manualRange = false;   // 滑块拖过→手动优先，自动退让
@@ -238,6 +242,9 @@ public class CurveActivity extends Activity implements CurveView.Listener, Senso
         addPill(row2, pill("编辑点", false, new View.OnClickListener() {
             public void onClick(View v) { askEdit(); }
         }), 1f);
+        addPill(row2, pill("方案", false, new View.OnClickListener() {
+            public void onClick(View v) { showProfiles(); }
+        }), 1f);
         root.addView(row2);
 
         // 信息条
@@ -364,10 +371,14 @@ public class CurveActivity extends Activity implements CurveView.Listener, Senso
         btnRedo = miniBtn("↷", new View.OnClickListener() {
             public void onClick(View v) { doRedo(); }
         });
+        btnFlat = miniBtn("—", new View.OnClickListener() {
+            public void onClick(View v) { doFlatten(); }
+        });
         btnOrigin = originBtn(new View.OnClickListener() {
             public void onClick(View v) { restoreBaseline(); }
         });
         tools.addView(btnUndo);
+        tools.addView(btnFlat);
         tools.addView(btnOrigin);
         tools.addView(btnRedo);
 
@@ -924,6 +935,368 @@ public class CurveActivity extends Activity implements CurveView.Listener, Senso
     }
 
 
+    // ---------- 方案管理（最多 5 个） ----------
+    private File profileFile() { return new File(getFilesDir(), "profiles.conf"); }
+
+    /**
+     * 读方案文件。格式简单到不用 JSON，一行一个槽：
+     *   slot0_name=夜间模式
+     *   slot0_mode=delta
+     *   slot0_points=1:13.3,10:121.4,...
+     *   slot0_delta=1:-17.8,10:55.9,...
+     * active=夜间模式
+     */
+    private String[] readProfileField(int slot, String field) {
+        String[] out = new String[1];
+        File f = profileFile();
+        if (!f.exists()) return null;
+        try {
+            BufferedReader br = new BufferedReader(new FileReader(f));
+            String line;
+            String key = "slot" + slot + "_" + field + "=";
+            while ((line = br.readLine()) != null) {
+                line = line.trim();
+                if (line.startsWith(key)) { out[0] = line.substring(key.length()); break; }
+            }
+            br.close();
+        } catch (Throwable ignored) {}
+        return out[0] == null ? null : out;
+    }
+
+    private String profileName(int slot) {
+        String[] v = readProfileField(slot, "name");
+        return v == null ? "" : v[0];
+    }
+
+    private void writeActiveProfile(String name) {
+        activeProfile = name == null ? "" : name;
+        try {
+            // 保留原有槽内容，只改 active 行
+            StringBuilder sb = new StringBuilder();
+            File f = profileFile();
+            if (f.exists()) {
+                BufferedReader br = new BufferedReader(new FileReader(f));
+                String line;
+                while ((line = br.readLine()) != null) {
+                    if (line.trim().startsWith("active=")) continue;
+                    if (line.trim().isEmpty()) continue;
+                    sb.append(line.trim()).append('\n');
+                }
+                br.close();
+            }
+            if (activeProfile.length() > 0) sb.append("active=").append(activeProfile).append('\n');
+            FileOutputStream out = new FileOutputStream(f, false);
+            out.write(sb.toString().getBytes("UTF-8"));
+            out.close();
+        } catch (Throwable ignored) {}
+        refreshRunningTag();
+        refreshFlatBtn();
+    }
+
+    private String readActiveProfile() {
+        File f = profileFile();
+        if (!f.exists()) return "";
+        try {
+            BufferedReader br = new BufferedReader(new FileReader(f));
+            String line;
+            while ((line = br.readLine()) != null) {
+                line = line.trim();
+                if (line.startsWith("active=")) { br.close(); return line.substring(7).trim(); }
+            }
+            br.close();
+        } catch (Throwable ignored) {}
+        return "";
+    }
+
+    /** 保存当前界面状态到指定槽 */
+    private void saveProfileTo(int slot, String name) {
+        String mode = cv.isDelta() ? "delta" : "abs";
+        String absPts = ptsStr(absX, absY);
+        String dlPts = ptsStr(dlX, dlY);
+        String luxMaxStr = trim(cv.getLuxMax());
+        String viewMaxStr = trim(cv.getViewMax() > 0 ? cv.getViewMax() : cv.getLuxMax());
+
+        // 读全文件、替换该槽的四行、其余原样保留
+        StringBuilder sb = new StringBuilder();
+        File f = profileFile();
+        try {
+            if (f.exists()) {
+                BufferedReader br = new BufferedReader(new FileReader(f));
+                String line;
+                String pre = "slot" + slot + "_";
+                while ((line = br.readLine()) != null) {
+                    String t = line.trim();
+                    if (t.isEmpty()) continue;
+                    if (t.startsWith(pre)) continue;      // 该槽旧内容全部丢弃
+                    sb.append(t).append('\n');
+                }
+                br.close();
+            }
+            sb.append("slot").append(slot).append("_name=").append(name).append('\n');
+            sb.append("slot").append(slot).append("_mode=").append(mode).append('\n');
+            sb.append("slot").append(slot).append("_points=").append(absPts).append('\n');
+            sb.append("slot").append(slot).append("_delta=").append(dlPts).append('\n');
+            sb.append("slot").append(slot).append("_luxmax=").append(luxMaxStr).append('\n');
+            sb.append("slot").append(slot).append("_viewmax=").append(viewMaxStr).append('\n');
+            FileOutputStream out = new FileOutputStream(f, false);
+            out.write(sb.toString().getBytes("UTF-8"));
+            out.close();
+            writeActiveProfile(name);
+            toastTop("已存为方案「" + name + "」");
+        } catch (Throwable t) {
+            toastTop("保存方案失败");
+        }
+    }
+
+    private void deleteProfile(int slot) {
+        StringBuilder sb = new StringBuilder();
+        File f = profileFile();
+        String del = profileName(slot);
+        try {
+            if (f.exists()) {
+                BufferedReader br = new BufferedReader(new FileReader(f));
+                String line;
+                String pre = "slot" + slot + "_";
+                while ((line = br.readLine()) != null) {
+                    String t = line.trim();
+                    if (t.isEmpty()) continue;
+                    if (t.startsWith(pre)) continue;
+                    if (del.length() > 0 && t.equals("active=" + del)) continue;
+                    sb.append(t).append('\n');
+                }
+                br.close();
+            }
+            FileOutputStream out = new FileOutputStream(f, false);
+            out.write(sb.toString().getBytes("UTF-8"));
+            out.close();
+            if (del.length() > 0 && del.equals(activeProfile)) { activeProfile = ""; refreshRunningTag(); }
+            toastTop("已删除方案");
+        } catch (Throwable t) {
+            toastTop("删除失败");
+        }
+    }
+
+    /** 载入方案：直接把该槽内容写成 /data/system/brightcurve.conf，hook 约 124ms 内自动重载 */
+    private void loadProfile(int slot) {
+        String name = profileName(slot);
+        if (name.length() == 0) { toastTop("该槽是空的"); return; }
+        String[] modeA = readProfileField(slot, "mode");
+        String[] absA = readProfileField(slot, "points");
+        String[] dlA = readProfileField(slot, "delta");
+        String[] lm = readProfileField(slot, "luxmax");
+        String[] vm = readProfileField(slot, "viewmax");
+        String mode = modeA == null ? "delta" : modeA[0];
+        String absPts = absA == null ? "" : absA[0];
+        String dlPts = dlA == null ? "" : dlA[0];
+
+        final StringBuilder sb = new StringBuilder();
+        sb.append("enabled=1\n");
+        sb.append("mode=").append(mode).append('\n');
+        sb.append("lux_max=").append(lm == null ? trim(cv.getLuxMax()) : lm[0]).append('\n');
+        sb.append("view_max=").append(vm == null ? trim(cv.getLuxMax()) : vm[0]).append('\n');
+        sb.append("points=").append(absPts).append('\n');
+        sb.append("delta_points=").append(dlPts).append('\n');
+        final String conf = sb.toString();
+
+        new Thread(new Runnable() {
+            public void run() {
+                boolean ok = writeRoot("/data/system/brightcurve.conf", conf);
+                if (ok) rmRoot(PREVIEW);
+                ui.post(new Runnable() {
+                    public void run() {
+                        if (ok) {
+                            // 内存同步：模式与点集都要跟着换
+                            boolean toDelta = "delta".equalsIgnoreCase(
+                                    modeOf(conf));
+                            cv.setDelta(toDelta);
+                            btnMode.setText(toDelta ? "偏移模式" : "曲线模式");
+                            float[][] ap = parsePts(absPts);
+                            float[][] dp = parsePts(dlPts);
+                            if (ap != null) { absX = ap[0]; absY = ap[1]; }
+                            if (dp != null) { dlX = dp[0]; dlY = dp[1]; }
+                            savedAbsX = absX.clone(); savedAbsY = absY.clone();
+                            savedDlX = dlX.clone(); savedDlY = dlY.clone();
+                            savedPtsStr = absPts;
+                            savedDeltaStr = dlPts;
+                            savedModeStr = mode;
+                            savedIsDelta = toDelta;
+                            savedConfExists = true;
+                            if (toDelta) cv.setPoints(dlX.clone(), dlY.clone());
+                            else cv.setPoints(absX.clone(), absY.clone());
+                            captureBaseline();
+                            clearDraft();
+                            refreshUndoBtns();
+                            refreshSavedState();
+                            refreshFlatBtn();
+                            updateInfo();
+                            writeActiveProfile(name);
+                            toastTop("已切换到「" + name + "」");
+                        } else {
+                            toastTop("写入系统失败");
+                        }
+                    }
+                });
+            }
+        }).start();
+    }
+
+    private String modeOf(String conf) {
+        if (conf == null) return "";
+        for (String line : conf.split("\n")) {
+            line = line.trim();
+            if (line.startsWith("mode=")) return line.substring(5).trim();
+        }
+        return "";
+    }
+
+    /** 方案管理弹窗 */
+    private void showProfiles() {
+        final LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setPadding(dp(18), dp(12), dp(18), dp(6));
+
+        TextView hint = new TextView(this);
+        hint.setText("最多保存 5 个方案。载入后立即写入系统并生效。");
+        hint.setTextColor(C_DIM);
+        hint.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
+        hint.setPadding(0, 0, 0, dp(10));
+        box.addView(hint);
+
+        for (int i = 0; i < PROFILE_SLOTS; i++) {
+            final int slot = i;
+            final String nm = profileName(i);
+            boolean empty = nm.length() == 0;
+
+            LinearLayout row = new LinearLayout(this);
+            row.setOrientation(LinearLayout.HORIZONTAL);
+            row.setGravity(Gravity.CENTER_VERTICAL);
+            row.setBackground(roundBg(0xFF20242D, 12));
+            row.setPadding(dp(12), dp(10), dp(8), dp(10));
+            LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            rlp.setMargins(0, 0, 0, dp(8));
+
+            TextView t = new TextView(this);
+            t.setText(empty ? ("槽 " + (i + 1) + " · 空") : ("槽 " + (i + 1) + " · " + nm));
+            t.setTextColor(empty ? C_DIM : C_TEXT);
+            t.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f);
+            t.setSingleLine(true);
+            row.addView(t, new LinearLayout.LayoutParams(0,
+                    ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+            Button bSave = smallBtn(empty ? "存入" : "覆盖", new View.OnClickListener() {
+                public void onClick(View v) { askProfileName(slot, nm); }
+            });
+            row.addView(bSave);
+
+            if (!empty) {
+                Button bLoad = smallBtn("载入", new View.OnClickListener() {
+                    public void onClick(View v) { loadProfile(slot); }
+                });
+                row.addView(bLoad);
+                Button bDel = smallBtn("删", new View.OnClickListener() {
+                    public void onClick(View v) { confirmDeleteProfile(slot, nm); }
+                });
+                row.addView(bDel);
+            }
+            box.addView(row, rlp);
+        }
+
+        android.app.AlertDialog.Builder b = new android.app.AlertDialog.Builder(this);
+        b.setTitle("方案管理");
+        b.setView(box);
+        b.setNegativeButton("关闭", null);
+        b.show();
+    }
+
+    private Button smallBtn(String text, View.OnClickListener l) {
+        Button b = pill(text, false, l);
+        b.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, dp(30));
+        lp.setMargins(dp(6), 0, 0, 0);
+        b.setLayoutParams(lp);
+        b.setPadding(dp(12), 0, dp(12), 0);
+        return b;
+    }
+
+    private void askProfileName(final int slot, final String oldName) {
+        final android.widget.EditText et = new android.widget.EditText(this);
+        et.setText(oldName);
+        et.setHint("给这个方案起个名字");
+        et.setSingleLine(true);
+        et.setTextColor(C_TEXT);
+        et.setHintTextColor(C_DIM);
+        et.setPadding(dp(16), dp(10), dp(16), dp(10));
+        android.app.AlertDialog.Builder b = new android.app.AlertDialog.Builder(this);
+        b.setTitle("方案名");
+        b.setView(et);
+        b.setPositiveButton("保存", new DialogInterface.OnClickListener() {
+            public void onClick(DialogInterface d, int w) {
+                String nm = et.getText().toString().trim();
+                if (nm.length() == 0) { toastTop("名字不能为空"); return; }
+                if (nm.length() > 16) nm = nm.substring(0, 16);
+                saveProfileTo(slot, nm);
+                toast("重启界面后标题处会显示方案名");
+                showProfiles();
+            }
+        });
+        b.setNegativeButton("取消", null);
+        b.show();
+    }
+
+    private void confirmDeleteProfile(final int slot, final String nm) {
+        new android.app.AlertDialog.Builder(this)
+                .setTitle("删除方案")
+                .setMessage("确定删除「" + nm + "」？")
+                .setPositiveButton("删除", new DialogInterface.OnClickListener() {
+                    public void onClick(DialogInterface d, int w) {
+                        deleteProfile(slot);
+                        showProfiles();
+                    }
+                })
+                .setNegativeButton("取消", null)
+                .show();
+    }
+
+    // ---------- 一键拉直 ----------
+    /**
+     * 把当前编辑线（蓝线）拉成水平直线。
+     * 取值规则：找编辑线上最长的「连续等值」段，用它的均值作为统一值。
+     * 例：9 个点里 8 个都是 55.9、只有第一个是 -17.8，拉直后全部变 55.9。
+     */
+    private void doFlatten() {
+        if (!cv.isDelta()) { toastTop("曲线模式不支持拉直"); return; }
+        float[] cx = cv.copyX();
+        float[] cy = cv.copyY();
+        int n = cx.length;
+        if (n < 2) return;
+
+        final float EPS = 0.5f;   // 与状态条比对阈值一致
+        int bestStart = 0, bestLen = 1;
+        int curStart = 0;
+        for (int i = 1; i <= n; i++) {
+            boolean same = (i < n) && (Math.abs(cy[i] - cy[i - 1]) <= EPS);
+            if (!same) {
+                int len = i - curStart;
+                if (len > bestLen) { bestLen = len; bestStart = curStart; }
+                curStart = i;
+            }
+        }
+        if (bestLen < 2) { toastTop("找不到成段的水平线"); return; }
+
+        float sum = 0f;
+        for (int i = bestStart; i < bestStart + bestLen; i++) sum += cy[i];
+        float flat = Math.round(sum / bestLen);
+
+        for (int i = 0; i < n; i++) cy[i] = flat;
+        if (cv.isDelta()) { dlX = cx; dlY = cy; cv.setPoints(dlX.clone(), dlY.clone()); }
+        else { absX = cx; absY = cy; cv.setPoints(absX.clone(), absY.clone()); }
+        markDirty();
+        updateInfo();
+        toastTop("已拉直为 " + trim(flat));
+    }
+
     // ---------- 模式 ----------
     private void toggleMode() {
         if (cv.isDelta()) { dlX = cv.copyX(); dlY = cv.copyY(); }
@@ -948,6 +1321,7 @@ public class CurveActivity extends Activity implements CurveView.Listener, Senso
         saveDraft();
         refreshSavedState();
         updateInfo();
+        refreshFlatBtn();
     }
 
     /** 点集字符串按数值比对，避免 "45.3" 与 "45.30" 这类格式差被当成不同 */
@@ -1078,6 +1452,12 @@ public class CurveActivity extends Activity implements CurveView.Listener, Senso
      * 3) 两者都没有 → 全量程
      * 上下界都取 1/2/5×10^n 整刻度，可移植到任意机型
      */
+    /** 「一键拉直」只在偏移模式出现：曲线模式拉直会把整条曲线压平，没有意义 */
+    private void refreshFlatBtn() {
+        if (btnFlat == null) return;
+        btnFlat.setVisibility(cv.isDelta() ? View.VISIBLE : View.GONE);
+    }
+
     private void applySmartRange() {
         float cap = cv.getLuxMax();
         int mode = cv.getViewMode();
@@ -2300,6 +2680,12 @@ public class CurveActivity extends Activity implements CurveView.Listener, Senso
     /** 标题栏后缀：按「系统当前正在执行的已保存方案」显示，不是按界面当前模式 */
     private void refreshRunningTag() {
         if (tvRunningTag == null) return;
+        // 优先显示方案名；没有方案名时回退显示模式名
+        if (activeProfile == null || activeProfile.length() == 0) activeProfile = readActiveProfile();
+        if (activeProfile != null && activeProfile.length() > 0) {
+            tvRunningTag.setText(activeProfile + " 执行中");
+            return;
+        }
         File cf = confFile();
         String name = "";
         if (cf.exists()) {
