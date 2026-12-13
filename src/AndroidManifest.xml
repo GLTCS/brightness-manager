@@ -1,12 +1,44 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="com.operit.lspfix.brightness"
-    android:versionCode="2"
-    android:versionName="1.1">
+    android:versionCode="99"
+    android:versionName="9.9">
     <uses-sdk android:minSdkVersion="29" android:targetSdkVersion="34" />
-    <application android:label="BrightnessFix" android:hasCode="true">
+    <permission android:name="com.operit.lspfix.brightness.permission.READ_CURVE"
+        android:protectionLevel="dangerous"
+        android:label="读取亮度曲线" />
+    <permission android:name="com.operit.lspfix.brightness.permission.WRITE_PREVIEW"
+        android:protectionLevel="dangerous"
+        android:label="临时调整亮度曲线" />
+    <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.VIBRATE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <application android:label="亮度管理" android:icon="@mipmap/ic_launcher" android:roundIcon="@mipmap/ic_launcher" android:hasCode="true"
+        android:theme="@android:style/Theme.DeviceDefault.NoActionBar">
+        <service android:name="com.operit.lspfix.brightness.SampleService"
+            android:exported="false"
+            android:foregroundServiceType="specialUse">
+            <property android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="brightness curve sampling" />
+        </service>
+        <provider android:name="com.operit.lspfix.brightness.CurveProvider"
+            android:authorities="com.operit.lspfix.brightness.curve"
+            android:exported="true"
+            android:enabled="false"
+            android:readPermission="com.operit.lspfix.brightness.permission.READ_CURVE"
+            android:writePermission="com.operit.lspfix.brightness.permission.WRITE_PREVIEW" />
+        <activity android:name="com.operit.lspfix.brightness.CurveActivity"
+            android:exported="true"
+            android:label="亮度管理">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
         <meta-data android:name="xposedmodule" android:value="true" />
-        <meta-data android:name="xposeddescription" android:value="auto brightness offset" />
+        <meta-data android:name="xposeddescription" android:value="lux-nits curve takeover" />
         <meta-data android:name="xposedminversion" android:value="93" />
     </application>
 </manifest>
