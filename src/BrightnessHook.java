@@ -79,6 +79,10 @@ public class BrightnessHook implements IXposedHookLoadPackage {
 
     // 保存 AutomaticBrightnessController 实例，用于配置变化时主动触发重算
     private static volatile Object ABC_INST = null;
+    // 9.7：系统存在多个 AutomaticBrightnessController（不同 display），
+    // 只记第一个会抓到非活跃实例（其 mAmbientLux 标记 old/invalid），
+    // 导致 valid 恒为 false、强制写入被永久跳过。改为登记全部并按活跃度挑选。
+    private static final java.util.ArrayList<Object> ABC_ALL = new java.util.ArrayList<Object>();
     // 系统原生曲线（取自 BrightnessConfiguration.getDefaultConfig，不含用户调整量）
     private static volatile float[] SYS_X = null;
     private static volatile float[] SYS_Y = null;
@@ -127,6 +131,7 @@ public class BrightnessHook implements IXposedHookLoadPackage {
                                         && "com.android.server.display.AutomaticBrightnessController"
                                         .equals(param.thisObject.getClass().getName())) {
                                     ABC_INST = param.thisObject;
+                                    registerAbc(param.thisObject);
                                 } else if (ABC_INST == null) {
                                     ABC_INST = param.thisObject;
                                 }
@@ -215,6 +220,68 @@ public class BrightnessHook implements IXposedHookLoadPackage {
     }
 
     // ---------- 环境光 ----------
+    /** 登记一个 ABC 实例（去重，上限 8 个防泄漏） */
+    private static void registerAbc(Object inst) {
+        if (inst == null) return;
+        synchronized (ABC_ALL) {
+            for (int i = 0; i < ABC_ALL.size(); i++) {
+                if (ABC_ALL.get(i) == inst) return;
+            }
+            ABC_ALL.add(inst);
+            while (ABC_ALL.size() > 8) ABC_ALL.remove(0);
+        }
+    }
+
+    /**
+     * 某实例的环境光是否有效。
+     * 优先读 mAmbientLuxValid；字段不存在/类型不符时用 mLastObservedLuxTime 兜底，
+     * 避免"读字段抛异常 → valid 恒 false → 永远跳过"这种静默失效。
+     */
+    private static boolean luxValidOf(Object abc) {
+        if (abc == null) return false;
+        try {
+            return XposedHelpers.getBooleanField(abc, "mAmbientLuxValid");
+        } catch (Throwable ignored) {}
+        // 兜底：能读到观测时间且 lux 可读，认为有效
+        try {
+            Object t = XposedHelpers.getObjectField(abc, "mLastObservedLuxTime");
+            if (t instanceof Number && ((Number) t).longValue() > 0L) return true;
+        } catch (Throwable ignored) {}
+        return false;
+    }
+
+    /** 选出当前活跃的 ABC 实例：优先 lux 有效且可读，其次第一个登记过的 */
+    private static Object pickActive() {
+        Object first = null;
+        synchronized (ABC_ALL) {
+            for (int i = 0; i < ABC_ALL.size(); i++) {
+                Object o = ABC_ALL.get(i);
+                if (first == null) first = o;
+                if (luxValidOf(o) && readLux(o) >= 0f) return o;
+            }
+        }
+        return first != null ? first : ABC_INST;
+    }
+
+    /** 诊断：把登记到的实例逐个写进日志，便于核对是不是抓错了 */
+    private static void dbgAbcPool(String where) {
+        StringBuilder sb = new StringBuilder();
+        synchronized (ABC_ALL) {
+            sb.append(where).append(" pool=").append(ABC_ALL.size());
+            for (int i = 0; i < ABC_ALL.size(); i++) {
+                Object o = ABC_ALL.get(i);
+                sb.append(" [").append(i)
+                  .append(" id=").append(Integer.toHexString(System.identityHashCode(o)))
+                  .append(" valid=").append(luxValidOf(o))
+                  .append(" lux=").append(readLux(o))
+                  .append("]");
+            }
+        }
+        Object act = pickActive();
+        sb.append(" -> active=").append(act == null ? "null" : Integer.toHexString(System.identityHashCode(act)));
+        dbg(sb.toString());
+    }
+
     private static float readLux(Object abc) {
         if (abc == null) return -1f;
         String[] names = new String[]{"mAmbientLux", "mLastAmbientLux", "mAmbientLuxFiltered"};
@@ -514,11 +581,12 @@ public class BrightnessHook implements IXposedHookLoadPackage {
     }
 
     private static void triggerRecompute() {
-        Object abc = ABC_INST;
+        Object abc = pickActive();
         if (abc == null) { dbg("recompute: abc=null"); return; }
-        boolean valid = false;
-        try { valid = XposedHelpers.getBooleanField(abc, "mAmbientLuxValid"); } catch (Throwable t) {}
-        float lux = getF(abc, "mAmbientLux");
+        // 9.7：用 luxValidOf 而非裸 getBooleanField，并记录实例池，防止抓错实例后静默失效
+        boolean valid = luxValidOf(abc);
+        float lux = readLux(abc);
+        dbgAbcPool("recompute");
         dbg("recompute start valid=" + valid + " lux=" + lux + " mScreenAuto=" + getF(abc, "mScreenAutoBrightness"));
         // 先让系统自己重算一次（能兼固走系统流程）
         try {
@@ -565,8 +633,16 @@ public class BrightnessHook implements IXposedHookLoadPackage {
                 while (true) {
                     try {
                         Thread.sleep(1000L);
-                        Object abc = ABC_INST;
-                        if (abc == null) continue;
+                        Object abc = pickActive();
+                        if (abc == null) {
+                            // 拿不到实例时也要报活，否则外部无从判断 hook 是死了还是在等
+                            long n0 = System.currentTimeMillis();
+                            if (n0 - lastHbTs > HB_INTERVAL_MS) {
+                                lastHbTs = n0;
+                                writeHeartbeat("wait-abc");
+                            }
+                            continue;
+                        }
                         if (!SYS_READY) {
                             // 优先级：DisplayDeviceConfig 真机曲线 > 反射 mapper 默认配置 > 内置表
                             if (exportSystemCurve() == null) loadSysCurve(abc);
