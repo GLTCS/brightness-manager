@@ -123,21 +123,22 @@ public class CurveProvider extends ContentProvider {
 
     // ---------------- 审计日志 ----------------
 
+    /**
+     * 写审计日志。
+     * 注意：App 进程 uid 无权直写 /data/system（实测 Permission denied，且异常会被吞掉），
+     * 所以必须走 su。行内容先 base64，避免包名/参数里的特殊字符破坏 shell 命令。
+     */
     static void log(String who, String op, String detail, boolean ok) {
         try {
             long ts = System.currentTimeMillis();
-            String line = ts + " " + who + " " + op + " " + detail + " " + (ok ? "ok" : "REJECT") + "\n";
-            File f = new File(API_LOG);
-            long len = f.exists() ? f.length() : 0L;
-            if (len > 256 * 1024) {           // 超过 256KB 截断重写，只留尾部
-                String keep = tail(f, 128 * 1024);
-                FileOutputStream o = new FileOutputStream(f, false);
-                o.write(keep.getBytes("UTF-8"));
-                o.close();
-            }
-            FileOutputStream o = new FileOutputStream(f, true);
-            o.write(line.getBytes("UTF-8"));
-            o.close();
+            String line = ts + " " + (who == null ? "unknown" : who) + " " + op + " "
+                    + detail + " " + (ok ? "ok" : "REJECT") + "\n";
+            String b64 = Base64.encodeToString(line.getBytes("UTF-8"), Base64.NO_WRAP);
+            // 超过 256KB 先截留尾部 128KB，再追加，避免日志无限增长
+            String cmd = "L=" + API_LOG + "; "
+                    + "if [ -f $L ] && [ $(stat -c%s $L) -gt 262144 ]; then tail -c 131072 $L > $L.t && mv $L.t $L; fi; "
+                    + "echo " + b64 + " | base64 -d >> $L; chmod 644 $L";
+            runRoot(cmd);
         } catch (Throwable ignored) {}
     }
 
@@ -439,15 +440,47 @@ public class CurveProvider extends ContentProvider {
         return runRoot("rm -f " + path) != null;
     }
 
-    private static String runRoot(String cmd) {
+    /**
+     * 执行 root 命令并等它结束。
+     * 超时上限 8 秒：su 授权框未响应时不能把调用方（可能是别的 App 的 Binder 调用）无限挂住。
+     */
+    private static String runRoot(final String cmd) {
+        Process p = null;
         try {
-            Process p = Runtime.getRuntime().exec(new String[]{"su", "-c", cmd});
-            BufferedReader br = new BufferedReader(new InputStreamReader(p.getInputStream()));
-            StringBuilder sb = new StringBuilder();
-            String l;
-            while ((l = br.readLine()) != null) sb.append(l);
-            br.close();
-            return p.waitFor() == 0 ? sb.toString() : null;
-        } catch (Throwable t) { return null; }
+            p = Runtime.getRuntime().exec(new String[]{"su", "-c", cmd});
+            final Process fp = p;
+            final StringBuilder sb = new StringBuilder();
+            Thread reader = new Thread(new Runnable() {
+                public void run() {
+                    try {
+                        BufferedReader br = new BufferedReader(new InputStreamReader(fp.getInputStream()));
+                        String l;
+                        while ((l = br.readLine()) != null) sb.append(l);
+                        br.close();
+                    } catch (Throwable ignored) {}
+                }
+            });
+            reader.setDaemon(true);
+            reader.start();
+            boolean done = waitFor(p, 8000L);
+            if (!done) {
+                try { p.destroy(); } catch (Throwable ignored) {}
+                return null;
+            }
+            reader.join(300L);
+            return p.exitValue() == 0 ? sb.toString() : null;
+        } catch (Throwable t) {
+            return null;
+        }
+    }
+
+    /** 带超时的等待，兼容 Java 8（API 26 上没有 Process.waitFor(timeout)） */
+    private static boolean waitFor(Process p, long ms) {
+        long t0 = System.currentTimeMillis();
+        while (System.currentTimeMillis() - t0 < ms) {
+            try { p.exitValue(); return true; } catch (Throwable running) {}
+            try { Thread.sleep(20L); } catch (Throwable ignored) {}
+        }
+        try { p.exitValue(); return true; } catch (Throwable ignored) { return false; }
     }
 }
