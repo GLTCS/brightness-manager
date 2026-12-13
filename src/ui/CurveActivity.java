@@ -1728,10 +1728,63 @@ public class CurveActivity extends Activity implements CurveView.Listener, Senso
         dotUpdate.setVisibility(View.GONE);
         getPreferences(MODE_PRIVATE).edit().putBoolean("update_read", true).commit();
 
-        ScrollView sv = new ScrollView(this);
-        LinearLayout box = new LinearLayout(this);
-        box.setOrientation(LinearLayout.VERTICAL);
-        box.setPadding(dp(22), dp(10), dp(22), dp(6));
+        // 9.8：原来 12 个区块纵向堆成一长条，找「外部接口」要滚很久。
+        // 改为 4 个 Tab：常用 / 接口 / 采样 / 说明。每个 Tab 内部仍是独立的纵向列表。
+        final LinearLayout page = new LinearLayout(this);
+        page.setOrientation(LinearLayout.VERTICAL);
+
+        // ---- Tab 按钮行 ----
+        final LinearLayout tabRow = new LinearLayout(this);
+        tabRow.setOrientation(LinearLayout.HORIZONTAL);
+        tabRow.setPadding(dp(14), dp(8), dp(14), dp(4));
+
+        final ScrollView sv = new ScrollView(this);
+        // 固定高度：内容多少都不改高度，Tab 按钮行才不会上下漂
+        sv.setLayoutParams(new LinearLayout.LayoutParams(
+                android.view.ViewGroup.LayoutParams.MATCH_PARENT,
+                (int) (getResources().getDisplayMetrics().heightPixels * 0.62f)));
+        final LinearLayout boxCommon = newBox();
+        final LinearLayout boxApi = newBox();
+        final LinearLayout boxSample = newBox();
+        final LinearLayout boxAbout = newBox();
+
+        final Button[] tabBtns = new Button[4];
+        final LinearLayout[] tabBoxes = new LinearLayout[]{boxCommon, boxApi, boxSample, boxAbout};
+        final String[] tabNames = new String[]{"常用", "接口", "采样", "说明"};
+
+        for (int i = 0; i < 4; i++) {
+            final int idx = i;
+            Button b = pill(tabNames[i], i == 0, null);
+            stylePill(b, i == 0, tabNames[i]);
+            b.setOnClickListener(new View.OnClickListener() {
+                public void onClick(View v) {
+                    for (int k = 0; k < 4; k++) {
+                        boolean on = (k == idx);
+                        tabBoxes[k].setVisibility(on ? View.VISIBLE : View.GONE);
+                        stylePill(tabBtns[k], on, tabNames[k]);
+                    }
+                }
+            });
+            tabBtns[i] = b;
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0,
+                    android.view.ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+            lp.setMargins(dp(3), 0, dp(3), 0);
+            tabRow.addView(b, lp);
+        }
+        page.addView(tabRow);
+        page.addView(sv);
+        LinearLayout svHost = new LinearLayout(this);
+        svHost.setOrientation(LinearLayout.VERTICAL);
+        svHost.addView(boxCommon);
+        svHost.addView(boxApi);
+        svHost.addView(boxSample);
+        svHost.addView(boxAbout);
+        sv.addView(svHost);
+        boxSample.setVisibility(View.GONE);
+        boxApi.setVisibility(View.GONE);
+        boxAbout.setVisibility(View.GONE);
+
+        LinearLayout box = boxCommon;   // 以下原有代码全部写进「常用」
 
         box.addView(section("设备"));
         box.addView(kv("型号", marketModel() + "  (" + Build.MODEL + ")"));
@@ -1774,6 +1827,7 @@ public class CurveActivity extends Activity implements CurveView.Listener, Senso
         if (!effective) box.addView(kvSmall("原因：" + why.toString()));
         box.addView(kvSmall("root 管写入配置，LSPosed 管改写亮度，两者必须都开才生效"));
 
+        box = boxApi;
         box.addView(section("外部接口"));
         box.addView(kvSmall("让其它 App 读写本软件的曲线（默认关闭，开启后才存在）"));
         final TextView tvApiState = new TextView(this);
@@ -1925,6 +1979,7 @@ public class CurveActivity extends Activity implements CurveView.Listener, Senso
         box.addView(kvSmall("brightcurve_draft.conf · 草稿"));
         box.addView(kvSmall("system_snapshot.conf · 系统曲线快照（首启自动写入，hook 拿到真机曲线后自动升级）"));
 
+        box = boxCommon;
         box.addView(section("量程"));
         // 量程模式：自动 / 全量程（手动态点一下回自动）
         final String[] zmName = new String[]{"自动", "全量程", "手动"};
@@ -1991,6 +2046,7 @@ public class CurveActivity extends Activity implements CurveView.Listener, Senso
         box.addView(segRow);
         box.addView(tvSegDesc);
 
+        box = boxSample;
         box.addView(section("后台采样"));
         final String[] smName = new String[]{"关闭", "跟随软件", "始终在后台"};
         final String[] smDesc = new String[]{
@@ -2055,6 +2111,7 @@ public class CurveActivity extends Activity implements CurveView.Listener, Senso
         box.addView(kvSmall("采样用于统计环境光分布，决定「自动量程」的默认范围"));
         box.addView(kvSmall("清空后无法恢复，将同时重置光照分布柱状图"));
 
+        box = boxCommon;
         box.addView(section("界面"));
         final Button bTip = pill(floatTip ? "浮空提示：开" : "浮空提示：关", floatTip, null);
         stylePill(bTip, floatTip, floatTip ? "浮空提示：开" : "浮空提示：关");
@@ -2072,6 +2129,7 @@ public class CurveActivity extends Activity implements CurveView.Listener, Senso
         box.addView(tipRow);
         box.addView(kvSmall("关闭后不再弹浮动提示，下方信息区仍会显示"));
 
+        box = boxAbout;
         box.addView(section("更新"));
         final String ver = verName();
         box.addView(kv("当前版本", ver));
@@ -2116,12 +2174,19 @@ public class CurveActivity extends Activity implements CurveView.Listener, Senso
         box.addView(kvSmall("黄柱：光照分布，越高越深＝采到越多"));
         box.addView(kvSmall("右下角 > / < ：切换聚焦范围"));
 
-        sv.addView(box);
         new AlertDialog.Builder(this)
                 .setTitle("设置")
-                .setView(sv)
+                .setView(page)
                 .setPositiveButton("关闭", null)
                 .show();
+    }
+
+    /** 设置页每个 Tab 的内容容器 */
+    private LinearLayout newBox() {
+        LinearLayout b = new LinearLayout(this);
+        b.setOrientation(LinearLayout.VERTICAL);
+        b.setPadding(dp(22), dp(6), dp(22), dp(6));
+        return b;
     }
 
     private TextView section(String s) {

@@ -50,7 +50,7 @@ public class CurveSelfTest {
 
             sb.append("\n【5】撤销预览\n");
             try {
-                int n = 0; // int n = cr.delete(...) 保留证据
+                int n = cr.delete(Uri.parse(U.toString() + "/preview"), null, null);
                 sb.append("删除行数=").append(n).append('\n');
             } catch (Throwable t) {
                 sb.append("异常=").append(t.getMessage()).append('\n');
@@ -132,19 +132,27 @@ public class CurveSelfTest {
         } catch (Throwable t) { return -1; }
     }
 
-    /** 等亮度稳定下来（最多 tryMs），返回最后一次读到的值 */
+    /**
+     * 等亮度发生变化并稳定下来，返回最终值。
+     * 关键：hook 的 watcher 每 1 秒才检查一次配置文件，所以不能“连续 3 次相同就算稳定”
+     * （那时只过了 60 毫秒，hook 还没动，会误判成“亮度没变”）。
+     * 先等值变化，变化后再等它连续 3 次不变，最多等 tryMs。
+     */
     private static int waitBright(Context c, long tryMs, int stepMs) {
-        int last = bright(c);
+        int base = bright(c);
         long t0 = System.currentTimeMillis();
+        int last = base;
+        boolean changed = false;
         int stable = 0;
         while (System.currentTimeMillis() - t0 < tryMs) {
             sleep(stepMs);
             int v = bright(c);
-            if (v == last) {
-                if (++stable >= 3) return v;
-            } else {
+            if (v != last) {
+                changed = true;
                 stable = 0;
                 last = v;
+            } else if (changed) {
+                if (++stable >= 3) return v;
             }
         }
         return last;
