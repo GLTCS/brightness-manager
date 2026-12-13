@@ -2,3 +2,9 @@
 !apk/*.apk
 build/
 *.log
+*.jks
+*.keystore
+*.tmp
+*.bak
+*.bak8*
+*.bak9*

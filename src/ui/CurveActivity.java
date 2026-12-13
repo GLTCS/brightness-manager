@@ -1701,6 +1701,29 @@ public class CurveActivity extends Activity implements CurveView.Listener, Senso
     }
 
     // ---------- 设置 ----------
+    /** 刷新设置页「接口状态」那一行文字（显示真实组件状态，不是记忆的开关） */
+    private void freshApiStateTv(TextView t) {
+        boolean pref = CurveProvider.isApiEnabled(this);
+        boolean comp = CurveProvider.componentEnabled(this);
+        String txt;
+        int col;
+        if (pref && comp) {
+            txt = "接口状态：已开启（外部 App 可访问）";
+            col = 0xFF66BB6A;
+        } else if (!pref && !comp) {
+            txt = "接口状态：已关闭（组件不存在，外部无法访问）";
+            col = C_DIM;
+        } else {
+            txt = "接口状态：异常（开关 " + (pref ? "开" : "关")
+                    + " / 组件 " + (comp ? "在" : "不在") + "），请再点一次开关";
+            col = 0xFFFF8A65;
+        }
+        t.setText(txt);
+        t.setTextColor(col);
+        t.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
+        t.setTypeface(Typeface.MONOSPACE);
+    }
+
     private void showSettings() {
         dotUpdate.setVisibility(View.GONE);
         getPreferences(MODE_PRIVATE).edit().putBoolean("update_read", true).commit();
@@ -1750,6 +1773,150 @@ public class CurveActivity extends Activity implements CurveView.Listener, Senso
                 effective ? 0xFF66BB6A : C_RED));
         if (!effective) box.addView(kvSmall("原因：" + why.toString()));
         box.addView(kvSmall("root 管写入配置，LSPosed 管改写亮度，两者必须都开才生效"));
+
+        box.addView(section("外部接口"));
+        box.addView(kvSmall("让其它 App 读写本软件的曲线（默认关闭，开启后才存在）"));
+        final TextView tvApiState = new TextView(this);
+        freshApiStateTv(tvApiState);
+        box.addView(tvApiState);
+        final Button bApi = pill(CurveProvider.isApiEnabled(this) ? "关闭接口" : "开启接口",
+                CurveProvider.isApiEnabled(this), null);
+        bApi.setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) {
+                boolean on = !CurveProvider.isApiEnabled(CurveActivity.this);
+                CurveProvider.setApiEnabled(CurveActivity.this, on);
+                if (on) {
+                    toastTop("接口已开启。白名单为空＝全部拒绝，请先在下方添加允许的 App");
+                } else {
+                    toastTop("接口已关闭：组件已从系统组件表移除");
+                }
+                bApi.setText(on ? "关闭接口" : "开启接口");
+                stylePill(bApi, on, on ? "关闭接口" : "开启接口");
+                freshApiStateTv(tvApiState);
+            }
+        });
+        box.addView(bApi);
+
+        box.addView(kv("白名单（默认空＝全部拒绝）", "", C_DIM));
+        final LinearLayout wlBox = new LinearLayout(this);
+        wlBox.setOrientation(LinearLayout.VERTICAL);
+        box.addView(wlBox);
+        final Runnable freshWl = new Runnable() {
+            public void run() {
+                wlBox.removeAllViews();
+                java.util.ArrayList<String> wl = CurveProvider.readWhitelist(CurveActivity.this);
+                if (wl.isEmpty()) {
+                    wlBox.addView(kvSmall("（空）任何 App 调本接口都会被拒绝"));
+                } else {
+                    for (final String p : wl) {
+                        LinearLayout row = new LinearLayout(CurveActivity.this);
+                        row.setOrientation(LinearLayout.HORIZONTAL);
+                        TextView t = new TextView(CurveActivity.this);
+                        t.setText(p);
+                        t.setTextColor(C_TEXT);
+                        t.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
+                        t.setTypeface(Typeface.MONOSPACE);
+                        android.widget.LinearLayout.LayoutParams lp =
+                                new android.widget.LinearLayout.LayoutParams(0,
+                                        android.view.ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+                        row.addView(t, lp);
+                        Button del = pill("移除", false, null);
+                        del.setOnClickListener(new View.OnClickListener() {
+                            public void onClick(View v) {
+                                java.util.ArrayList<String> cur = CurveProvider.readWhitelist(CurveActivity.this);
+                                cur.remove(p);
+                                CurveProvider.writeWhitelist(CurveActivity.this, cur);
+                                run();
+                            }
+                        });
+                        row.addView(del);
+                        wlBox.addView(row);
+                    }
+                }
+            }
+        };
+        freshWl.run();
+        Button bAdd = pill("＋ 添加允许的 App", false, null);
+        bAdd.setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) {
+                final java.util.ArrayList<String> names = new java.util.ArrayList<String>();
+                final java.util.ArrayList<String> pkgs = new java.util.ArrayList<String>();
+                java.util.List<android.content.pm.ApplicationInfo> all =
+                        getPackageManager().getInstalledApplications(0);
+                java.util.ArrayList<String> wl = CurveProvider.readWhitelist(CurveActivity.this);
+                for (android.content.pm.ApplicationInfo ai : all) {
+                    if (ai.packageName.equals(getPackageName())) continue;
+                    if (wl.contains(ai.packageName)) continue;
+                    names.add(String.valueOf(getPackageManager().getApplicationLabel(ai)) + "\n" + ai.packageName);
+                    pkgs.add(ai.packageName);
+                }
+                final boolean[] checked = new boolean[pkgs.size()];
+                new AlertDialog.Builder(CurveActivity.this)
+                        .setTitle("选择允许调用接口的 App")
+                        .setMultiChoiceItems(names.toArray(new CharSequence[0]), checked,
+                                new DialogInterface.OnMultiChoiceClickListener() {
+                                    public void onClick(DialogInterface d, int which, boolean isChecked) {
+                                        checked[which] = isChecked;
+                                    }
+                                })
+                        .setPositiveButton("添加", new DialogInterface.OnClickListener() {
+                            public void onClick(DialogInterface d, int w) {
+                                java.util.ArrayList<String> cur = CurveProvider.readWhitelist(CurveActivity.this);
+                                for (int i = 0; i < pkgs.size(); i++) {
+                                    if (checked[i] && !cur.contains(pkgs.get(i))) cur.add(pkgs.get(i));
+                                }
+                                CurveProvider.writeWhitelist(CurveActivity.this, cur);
+                                freshWl.run();
+                                toastTop("白名单已更新，共 " + cur.size() + " 个");
+                            }
+                        })
+                        .setNegativeButton("取消", null)
+                        .show();
+            }
+        });
+        box.addView(bAdd);
+
+        box.addView(kvSmall("本接口只允许其它 App 写「临时预览」（关机或撤销即还原）"));
+        box.addView(kvSmall("永久配置只能在本界面点「保存应用」写入，第三方改不了"));
+        box.addView(kvSmall("亮度下限 " + (int) CurveProvider.BRIGHT_MIN
+                + "，最多 " + CurveProvider.MAX_POINTS + " 点，每秒最多 5 次，5 分钟 50 次后熔断"));
+
+        Button bLog = pill("查看调用记录", false, null);
+        bLog.setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) {
+                String log = CurveProvider.readLogTail(CurveActivity.this, 20);
+                if (log.trim().length() == 0) log = "（暂无调用记录）";
+                new AlertDialog.Builder(CurveActivity.this)
+                        .setTitle("接口调用记录（最近 20 条）")
+                        .setMessage(log)
+                        .setPositiveButton("关闭", null)
+                        .show();
+            }
+        });
+        box.addView(bLog);
+
+        Button bTest = pill("接口自测", false, null);
+        bTest.setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) {
+                toastTop("自测中，约需 10 秒…");
+                new Thread(new Runnable() {
+                    public void run() {
+                        final String r = CurveSelfTest.run(CurveActivity.this);
+                        android.util.Log.i("CurveApiTest", r);
+                        ui.post(new Runnable() {
+                            public void run() {
+                                new AlertDialog.Builder(CurveActivity.this)
+                                        .setTitle("接口自测结果")
+                                        .setMessage(r)
+                                        .setPositiveButton("关闭", null)
+                                        .show();
+                            }
+                        });
+                    }
+                }).start();
+            }
+        });
+        box.addView(bTest);
 
         box.addView(section("数据文件"));
         box.addView(kvSmall(getFilesDir().getAbsolutePath()));
