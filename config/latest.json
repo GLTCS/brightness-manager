@@ -1,11 +1,13 @@
 {
-  "versionCode": 75,
-  "versionName": "9.5",
-  "apk": "apk/BrightnessManager-9.5.apk",
-  "md5": "89968bd2794bc145bfd2199cb0748ed7",
-  "size": 176997,
-  "date": "2026-12-12",
-  "notes": "修复方案管理弹窗保存/删除后列表不刷新：AlertDialog 已显示时 setView 无效，改为常驻容器 + removeAllViews 就地重建",
+  "versionCode": 100,
+  "versionName": "9.10",
+  "apk": "apk/BrightnessManager-9.10.apk",
+  "md5": "867356ec5eff01a34e8497fc85ecdd06",
+  "size": 217957,
+  "date": "2026-12-19",
+  "notes": "新增自动化规则：可按时间段、前台应用等条件自动切换方案/固定亮度/叠加偏移等。自动页入口在主界面第二排「自动」。",
   "repo": "https://github.com/GLTCS/brightness-manager",
-  "releases": "https://github.com/GLTCS/brightness-manager/releases"
+  "releases": "https://github.com/GLTCS/brightness-manager/releases",
+  "notes_zh": "新增自动化规则功能（按时间/前台应用等条件自动执行切方案、固定亮度、偏移、限幅等动作）。",
+  "notes_en": "Adds automation rules: switch profiles, fixed brightness, offset, limits by time, foreground app, and more."
 }

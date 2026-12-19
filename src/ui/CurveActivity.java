@@ -42,6 +42,11 @@ import java.net.URL;
 import java.util.ArrayList;
 import java.util.Locale;
 
+import com.operit.lspfix.brightness.auto.AutoRegistry;
+import com.operit.lspfix.brightness.auto.Rule;
+import com.operit.lspfix.brightness.auto.RuleStore;
+import com.operit.lspfix.brightness.auto.RuleEditDialog;
+
 public class CurveActivity extends Activity implements CurveView.Listener, SensorEventListener {
 
     private static final int C_BG = 0xFF0C0E12;
@@ -63,7 +68,9 @@ public class CurveActivity extends Activity implements CurveView.Listener, Senso
     private View dotUpdate;
     private View btnUndo, btnRedo, btnOrigin, btnFlat;
     /** 当前激活的方案名（空 = 未使用方案，标题区回退显示模式名） */
-    private String activeProfile = "";
+    private volatile String activeProfile = "";
+    /** 保护 slot0 文件的读改写，避免「保存方案」与「记住生效方案」互相覆盖 */
+    private final Object slot0Lock = new Object();
     /** 方案槽数量 */
     private static final int PROFILE_SLOTS = 5;
     private TextView tvFormula;
@@ -245,6 +252,10 @@ public class CurveActivity extends Activity implements CurveView.Listener, Senso
         addPill(row2, pill("方案", false, new View.OnClickListener() {
             public void onClick(View v) { showProfiles(); }
         }), 1f);
+        btnAuto = pill("自动", false, new View.OnClickListener() {
+            public void onClick(View v) { toggleAuto(); }
+        });
+        addPill(row2, btnAuto, 1f);
         root.addView(row2);
 
         // 信息条
@@ -284,8 +295,9 @@ public class CurveActivity extends Activity implements CurveView.Listener, Senso
         ilp.setMargins(dp(12), dp(8), dp(12), 0);
         root.addView(infoBox, ilp);
 
-        // 图表卡片
+        // 图表卡片（同时提升为字段：自动页要往这张卡片上叠面板）
         FrameLayout card = new FrameLayout(this);
+        chartCard = card;
         card.setBackground(roundBg(C_CARD, 18));
         LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f);
@@ -300,6 +312,7 @@ public class CurveActivity extends Activity implements CurveView.Listener, Senso
 
         // 撤销 / 重做 悬浮按钮
         LinearLayout tools = new LinearLayout(this);
+        toolsBar = tools;
         tools.setOrientation(LinearLayout.HORIZONTAL);
         FrameLayout.LayoutParams tlp = new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
@@ -337,6 +350,7 @@ public class CurveActivity extends Activity implements CurveView.Listener, Senso
 
         // 量程与刻度按钮已移入设置页，这里只留滑块
         LinearLayout zoomBar = new LinearLayout(this);
+        zoomBarV = zoomBar;
         zoomBar.setOrientation(LinearLayout.HORIZONTAL);
         zoomBar.setGravity(Gravity.CENTER_VERTICAL);
         zoomBar.setPadding(dp(14), dp(2), dp(14), 0);
@@ -406,7 +420,19 @@ public class CurveActivity extends Activity implements CurveView.Listener, Senso
         samplingMode = Math.max(0, Math.min(2, samplingMode));
         samplingOn = (samplingMode != 0);
         if (samplingOn) startSampling();
+        // 首次运行先把旧方案/旧文件迁到新位置（异步），迁完再重读一次
+        boolean needMigrate = !slotMigratedMark().exists();
+        migrateOnce();
         loadConf();
+        prefetchSlots();
+        if (needMigrate) {
+            ui.postDelayed(new Runnable() {
+                public void run() {
+                    loadConf();
+                    prefetchSlots();
+                }
+            }, 2500L);
+        }
         captureBaseline();
         lastStateA = ptsStr(absX, absY);
         lastStateD = ptsStr(dlX, dlY);
@@ -871,7 +897,7 @@ public class CurveActivity extends Activity implements CurveView.Listener, Senso
 
     /**
      * 维护「原机曲线快照」。三档来源，优先级从上到下：
-     *   1) hook 从 DisplayDeviceConfig 读到的真机曲线（/data/system/brightcurve_system.conf）
+     *   1) hook 从 DisplayDeviceConfig 读到的真机曲线（/data/system/brightness_system.conf）
      *   2) 已有快照（历史留存）
      *   3) 内置九点表（兜底，与 NX769J 真机一致，但机型不确定时不保证）
      * 只要拿到更高的来源，就覆写升级，并写明 source= 方便排查。
@@ -882,7 +908,7 @@ public class CurveActivity extends Activity implements CurveView.Listener, Senso
         if ("hook".equals(curSrc)) return;   // 已是最高来源，不再动
 
         // 1) 真机曲线（hook 导出）
-        File exported = new File("/data/system/brightcurve_system.conf");
+        File exported = new File("/data/system/brightness_system.conf");
         if (exported.exists() && exported.canRead()) {
             try {
                 BufferedReader br = new BufferedReader(new FileReader(exported));
@@ -936,7 +962,154 @@ public class CurveActivity extends Activity implements CurveView.Listener, Senso
 
 
     // ---------- 方案管理（最多 5 个） ----------
-    private File profileFile() { return new File(getFilesDir(), "profiles.conf"); }
+    // ---------- 方案存储（单一数据源） ----------
+    /**
+     * 方案目录：/data/system/brightness_slots
+     *
+     * 为什么必须放这里：hook 跑在 system_server（uid=system），SELinux 不允许它
+     * 读本 App 的私有目录（app_data_file 带 category，实测 runcon 也被拒）。
+     * 放在 /data/system 下 hook 能直接读，App 又能用 root 通道写，
+     * 于是两边共用同一份文件，不再有第二份副本要同步。
+     */
+    private static final String SLOT_DIR = "/data/system/brightness_slots";
+    /** 旧方案文件（App 私有），仅用于一次性迁移 */
+    private File legacyProfileFile() { return new File(getFilesDir(), "profiles.conf"); }
+    /** 迁移完成标记，避免每次启动都跑一遍 su */
+    private File slotMigratedMark() { return new File(getFilesDir(), ".slots_migrated_v1"); }
+
+    /** 槽文件内存缓存：key=槽号，value=全文；null 表示空槽 */
+    private final java.util.Map<Integer, String> slotCache = new java.util.HashMap<Integer, String>();
+    /** 缓存是否已经从磁盘预取过 */
+    private volatile boolean slotCacheReady = false;
+
+    /**
+     * 读槽内容（只走内存，绝不阻塞主线程）。
+     * 首次调用时缓存还没填，返回 null，由 prefetchSlots() 在后台补上。
+     */
+    private String readSlotRaw(int slot) {
+        if (!slotCacheReady) return null;
+        return slotCache.get(slot);
+    }
+
+    /** 后台把全部槽读进内存，读完刷新界面 */
+    private void prefetchSlots() {
+        new Thread(new Runnable() {
+            public void run() {
+                final java.util.Map<Integer, String> got = new java.util.HashMap<Integer, String>();
+                for (int i = 0; i < PROFILE_SLOTS; i++) {
+                    String out = runRoot("cat " + SLOT_DIR + "/slot" + i + ".conf 2>/dev/null");
+                    if (out != null && out.trim().length() > 0) got.put(i, out);
+                }
+                ui.post(new Runnable() {
+                    public void run() {
+                        slotCache.clear();
+                        slotCache.putAll(got);
+                        slotCacheReady = true;
+                        // 缓存就绪后补齐「当前生效方案」名
+                        String ap = "";
+                        String raw0 = slotCache.get(0);
+                        if (raw0 != null) {
+                            for (String line : raw0.split("\n")) {
+                                line = line.trim();
+                                if (line.startsWith("active=")) { ap = line.substring(7).trim(); break; }
+                            }
+                        }
+                        if (ap.length() > 0) activeProfile = ap;
+                        refreshRunningTag();
+                        refreshProfileDialog();
+                    }
+                });
+            }
+        }).start();
+    }
+
+    /** 写某个槽的文件；内容为空视为删除。写成功后同步更新缓存 */
+    private boolean writeSlotRaw(int slot, String content) {
+        boolean ok;
+        if (content == null || content.trim().length() == 0) {
+            ok = runRoot("rm -f " + SLOT_DIR + "/slot" + slot + ".conf") != null;
+            if (ok) slotCache.remove(slot);
+        } else {
+            runRoot("mkdir -p " + SLOT_DIR);
+            ok = writeRoot(SLOT_DIR + "/slot" + slot + ".conf", content);
+            if (ok) slotCache.put(slot, content);
+        }
+        return ok;
+    }
+
+    /**
+     * 一次性迁移：
+     *   1) 旧 profiles.conf 里的 slotN_* 拆成 slotN.conf
+     *   2) 旧 /data/system/brightcurve_* 改名成 brightness_*
+     *   3) 成功后删旧文件，并写标记
+     * 整个过程幂等：标记存在就直接跳过。
+     */
+    private void migrateOnce() {
+        final File mark = slotMigratedMark();
+        if (mark.exists()) return;
+        new Thread(new Runnable() {
+            public void run() {
+                boolean allOk = true;
+                String oldAll = null;
+                // --- 1. 读旧 profiles.conf 全文 ---
+                File old = legacyProfileFile();
+                if (old.exists()) {
+                    try {
+                        BufferedReader br = new BufferedReader(new FileReader(old));
+                        StringBuilder sb = new StringBuilder();
+                        String line;
+                        while ((line = br.readLine()) != null) sb.append(line).append('\n');
+                        br.close();
+                        oldAll = sb.toString();
+                    } catch (Throwable t) { allOk = false; }
+                }
+                // --- 2. 按槽拆分写新目录 ---
+                if (oldAll != null && oldAll.length() > 0) {
+                    runRoot("mkdir -p " + SLOT_DIR);
+                    for (int slot = 0; slot < PROFILE_SLOTS; slot++) {
+                        String pre = "slot" + slot + "_";
+                        StringBuilder body = new StringBuilder();
+                        boolean has = false;
+                        for (String raw : oldAll.split("\n")) {
+                            String t = raw.trim();
+                            if (t.length() == 0) continue;
+                            if (t.startsWith(pre)) {
+                                // slotN_name=xx  ->  name=xx
+                                body.append(t.substring(pre.length())).append('\n');
+                                has = true;
+                            } else if (slot == 0 && t.startsWith("active=")) {
+                                body.append(t).append('\n');
+                            }
+                        }
+                        if (!has) continue;
+                        if (!writeRoot(SLOT_DIR + "/slot" + slot + ".conf", body.toString())) allOk = false;
+                    }
+                }
+                // --- 3. 旧 /data/system/brightcurve_* 改名 ---
+                String[][] renames = new String[][]{
+                        {"/data/system/brightcurve.conf", "/data/system/brightness.conf"},
+                        {"/data/system/brightcurve_preview.conf", "/data/system/brightness_preview.conf"},
+                        {"/data/system/brightcurve_rules.conf", "/data/system/brightness_rules.conf"},
+                        {"/data/system/brightcurve_system.conf", "/data/system/brightness_system.conf"},
+                        {"/data/system/brightcurve_hook.txt", "/data/system/brightness_hook.txt"},
+                        {"/data/system/brightcurve_dbg.txt", "/data/system/brightness_dbg.txt"},
+                        {"/data/system/brightcurve_hit.txt", "/data/system/brightness_hit.txt"},
+                        {"/data/system/brightcurve_api.log", "/data/system/brightness_api.log"},
+                };
+                for (String[] r : renames) {
+                    runRoot("[ -f " + r[0] + " ] && mv -f " + r[0] + " " + r[1] + " ; true");
+                }
+                // --- 4. 迁移成功才删旧方案文件并写标记 ---
+                if (allOk) {
+                    try {
+                        old.delete();
+                        mark.createNewFile();
+                        runRoot("chmod 644 " + SLOT_DIR + "/*.conf 2>/dev/null ; true");
+                    } catch (Throwable ignored) {}
+                }
+            }
+        }).start();
+    }
 
     /**
      * 读方案文件。格式简单到不用 JSON，一行一个槽：
@@ -947,20 +1120,16 @@ public class CurveActivity extends Activity implements CurveView.Listener, Senso
      * active=夜间模式
      */
     private String[] readProfileField(int slot, String field) {
-        String[] out = new String[1];
-        File f = profileFile();
-        if (!f.exists()) return null;
-        try {
-            BufferedReader br = new BufferedReader(new FileReader(f));
-            String line;
-            String key = "slot" + slot + "_" + field + "=";
-            while ((line = br.readLine()) != null) {
-                line = line.trim();
-                if (line.startsWith(key)) { out[0] = line.substring(key.length()); break; }
+        String raw = readSlotRaw(slot);
+        if (raw == null) return null;
+        String key = field + "=";
+        for (String line : raw.split("\n")) {
+            line = line.trim();
+            if (line.startsWith(key)) {
+                return new String[]{line.substring(key.length()).trim()};
             }
-            br.close();
-        } catch (Throwable ignored) {}
-        return out[0] == null ? null : out;
+        }
+        return null;
     }
 
     private String profileName(int slot) {
@@ -968,115 +1137,123 @@ public class CurveActivity extends Activity implements CurveView.Listener, Senso
         return v == null ? "" : v[0];
     }
 
+    /**
+     * 记住当前生效的方案名。
+     * 单一数据源下 active 只存在于 slot0.conf 里（它本来就代表「当前生效那一套」），
+     * 所以这里只在 slot0.conf 中维护 active= 行，不再有第二份索引文件。
+     */
     private void writeActiveProfile(String name) {
         activeProfile = name == null ? "" : name;
-        try {
-            // 保留原有槽内容，只改 active 行
-            StringBuilder sb = new StringBuilder();
-            File f = profileFile();
-            if (f.exists()) {
-                BufferedReader br = new BufferedReader(new FileReader(f));
-                String line;
-                while ((line = br.readLine()) != null) {
-                    if (line.trim().startsWith("active=")) continue;
-                    if (line.trim().isEmpty()) continue;
-                    sb.append(line.trim()).append('\n');
+        final String want = activeProfile;
+        new Thread(new Runnable() {
+            public void run() {
+                synchronized (slot0Lock) {
+                    try {
+                        String raw = readSlotRaw(0);
+                        StringBuilder sb = new StringBuilder();
+                        if (raw != null) {
+                            for (String line : raw.split("\n")) {
+                                String t = line.trim();
+                                if (t.length() == 0) continue;
+                                if (t.startsWith("active=")) continue;
+                                sb.append(t).append('\n');
+                            }
+                        }
+                        if (want != null && want.length() > 0) sb.append("active=").append(want).append('\n');
+                        writeSlotRaw(0, sb.toString());
+                    } catch (Throwable ignored) {}
                 }
-                br.close();
             }
-            if (activeProfile.length() > 0) sb.append("active=").append(activeProfile).append('\n');
-            FileOutputStream out = new FileOutputStream(f, false);
-            out.write(sb.toString().getBytes("UTF-8"));
-            out.close();
-        } catch (Throwable ignored) {}
+        }).start();
         refreshRunningTag();
         refreshFlatBtn();
     }
 
     private String readActiveProfile() {
-        File f = profileFile();
-        if (!f.exists()) return "";
-        try {
-            BufferedReader br = new BufferedReader(new FileReader(f));
-            String line;
-            while ((line = br.readLine()) != null) {
-                line = line.trim();
-                if (line.startsWith("active=")) { br.close(); return line.substring(7).trim(); }
-            }
-            br.close();
-        } catch (Throwable ignored) {}
+        String raw = readSlotRaw(0);
+        if (raw == null) return "";
+        for (String line : raw.split("\n")) {
+            line = line.trim();
+            if (line.startsWith("active=")) return line.substring(7).trim();
+        }
         return "";
     }
 
-    /** 保存当前界面状态到指定槽 */
-    private void saveProfileTo(int slot, String name) {
-        String mode = cv.isDelta() ? "delta" : "abs";
-        String absPts = ptsStr(absX, absY);
-        String dlPts = ptsStr(dlX, dlY);
-        String luxMaxStr = trim(cv.getLuxMax());
-        String viewMaxStr = trim(cv.getViewMax() > 0 ? cv.getViewMax() : cv.getLuxMax());
+    /** 保存当前界面状态到指定槽（直接写 slotN.conf，只此一份） */
+    private void saveProfileTo(final int slot, final String name) {
+        final String mode = cv.isDelta() ? "delta" : "abs";
+        final String absPts = ptsStr(absX, absY);
+        final String dlPts = ptsStr(dlX, dlY);
+        final String luxMaxStr = trim(cv.getLuxMax());
+        final String viewMaxStr = trim(cv.getViewMax() > 0 ? cv.getViewMax() : cv.getLuxMax());
 
-        // 读全文件、替换该槽的四行、其余原样保留
-        StringBuilder sb = new StringBuilder();
-        File f = profileFile();
-        try {
-            if (f.exists()) {
-                BufferedReader br = new BufferedReader(new FileReader(f));
-                String line;
-                String pre = "slot" + slot + "_";
-                while ((line = br.readLine()) != null) {
-                    String t = line.trim();
-                    if (t.isEmpty()) continue;
-                    if (t.startsWith(pre)) continue;      // 该槽旧内容全部丢弃
-                    sb.append(t).append('\n');
+        new Thread(new Runnable() {
+            public void run() {
+              synchronized (slot == 0 ? slot0Lock : this) {
+                try {
+                    // 保留该槽原有的 active 行（只有 slot0 会有）
+                    StringBuilder sb = new StringBuilder();
+                    String raw = readSlotRaw(slot);
+                    if (raw != null) {
+                        for (String line : raw.split("\n")) {
+                            String t = line.trim();
+                            if (t.length() == 0) continue;
+                            if (t.startsWith("active=")) { sb.append(t).append('\n'); }
+                        }
+                    }
+                    sb.append("name=").append(name).append('\n');
+                    sb.append("mode=").append(mode).append('\n');
+                    sb.append("points=").append(absPts).append('\n');
+                    sb.append("delta=").append(dlPts).append('\n');
+                    sb.append("luxmax=").append(luxMaxStr).append('\n');
+                    sb.append("viewmax=").append(viewMaxStr).append('\n');
+                    final boolean ok = writeSlotRaw(slot, sb.toString());
+                    ui.post(new Runnable() {
+                        public void run() {
+                            if (ok) {
+                                writeActiveProfile(name);
+                                toastTop("已存为方案「" + name + "」");
+                            } else {
+                                toastTop("保存方案失败");
+                            }
+                        }
+                    });
+                } catch (Throwable t) {
+                    ui.post(new Runnable() {
+                        public void run() { toastTop("保存方案失败"); }
+                    });
                 }
-                br.close();
+              }
             }
-            sb.append("slot").append(slot).append("_name=").append(name).append('\n');
-            sb.append("slot").append(slot).append("_mode=").append(mode).append('\n');
-            sb.append("slot").append(slot).append("_points=").append(absPts).append('\n');
-            sb.append("slot").append(slot).append("_delta=").append(dlPts).append('\n');
-            sb.append("slot").append(slot).append("_luxmax=").append(luxMaxStr).append('\n');
-            sb.append("slot").append(slot).append("_viewmax=").append(viewMaxStr).append('\n');
-            FileOutputStream out = new FileOutputStream(f, false);
-            out.write(sb.toString().getBytes("UTF-8"));
-            out.close();
-            writeActiveProfile(name);
-            toastTop("已存为方案「" + name + "」");
-        } catch (Throwable t) {
-            toastTop("保存方案失败");
-        }
+        }).start();
     }
 
-    private void deleteProfile(int slot) {
-        StringBuilder sb = new StringBuilder();
-        File f = profileFile();
-        String del = profileName(slot);
-        try {
-            if (f.exists()) {
-                BufferedReader br = new BufferedReader(new FileReader(f));
-                String line;
-                String pre = "slot" + slot + "_";
-                while ((line = br.readLine()) != null) {
-                    String t = line.trim();
-                    if (t.isEmpty()) continue;
-                    if (t.startsWith(pre)) continue;
-                    if (del.length() > 0 && t.equals("active=" + del)) continue;
-                    sb.append(t).append('\n');
+    private void deleteProfile(final int slot) {
+        final String del = profileName(slot);
+        new Thread(new Runnable() {
+            public void run() {
+                try {
+                    writeSlotRaw(slot, null);   // 内容为空 => 删文件
+                    if (del.length() > 0 && del.equals(activeProfile)) {
+                        activeProfile = "";
+                        writeActiveProfile("");
+                    }
+                    ui.post(new Runnable() {
+                        public void run() {
+                            refreshRunningTag();
+                            toastTop("已删除方案");
+                        }
+                    });
+                } catch (Throwable t) {
+                    ui.post(new Runnable() {
+                        public void run() { toastTop("删除失败"); }
+                    });
                 }
-                br.close();
             }
-            FileOutputStream out = new FileOutputStream(f, false);
-            out.write(sb.toString().getBytes("UTF-8"));
-            out.close();
-            if (del.length() > 0 && del.equals(activeProfile)) { activeProfile = ""; refreshRunningTag(); }
-            toastTop("已删除方案");
-        } catch (Throwable t) {
-            toastTop("删除失败");
-        }
+        }).start();
     }
 
-    /** 载入方案：直接把该槽内容写成 /data/system/brightcurve.conf，hook 约 124ms 内自动重载 */
+    /** 载入方案：直接把该槽内容写成 /data/system/brightness.conf，hook 约 124ms 内自动重载 */
     private void loadProfile(int slot) {
         String name = profileName(slot);
         if (name.length() == 0) { toastTop("该槽是空的"); return; }
@@ -1100,7 +1277,7 @@ public class CurveActivity extends Activity implements CurveView.Listener, Senso
 
         new Thread(new Runnable() {
             public void run() {
-                boolean ok = writeRoot("/data/system/brightcurve.conf", conf);
+                boolean ok = writeRoot("/data/system/brightness.conf", conf);
                 if (ok) rmRoot(PREVIEW);
                 ui.post(new Runnable() {
                     public void run() {
@@ -1147,6 +1324,313 @@ public class CurveActivity extends Activity implements CurveView.Listener, Senso
             if (line.startsWith("mode=")) return line.substring(5).trim();
         }
         return "";
+    }
+
+    // ---------- 自动模式 ----------
+    /** 自动模式按钮 */
+    private Button btnAuto = null;
+    /** 是否处于自动模式（图表区当底板用） */
+    private boolean autoMode = false;
+    /** 自动模式的卡片容器，叠在图表卡片上层 */
+    private LinearLayout autoPanel = null;
+    /** 当前图表卡片，进自动模式时用来叠面板 */
+    private FrameLayout chartCard = null;
+    /** 图表卡上的撤销/重做工具条，自动页要隐藏 */
+    private LinearLayout toolsBar = null;
+    /** 图表卡底部的量程滑块条，自动页要隐藏 */
+    private LinearLayout zoomBarV = null;
+
+    /** 规则内存副本：进自动页时从磁盘读一次，编辑都改它 */
+    private java.util.List<Rule> autoRules = null;
+    /** 自动页卡片容器，重绘时只换它的子 View */
+    private LinearLayout autoListHost = null;
+
+    /** 「自动」按钮：在主界面与自动页之间切换 */
+    private void toggleAuto() {
+        if (cv == null) return;
+        autoMode = !autoMode;
+
+        if (autoMode) {
+            // 1. 图表区变成只留底板的空壳
+            cv.setBoardOnly(true);
+            // 2. 隐藏与曲线编辑有关的一切控件
+            if (toolsBar != null) toolsBar.setVisibility(View.GONE);
+            if (zoomBarV != null) zoomBarV.setVisibility(View.GONE);
+            if (tvLegend != null) tvLegend.setVisibility(View.GONE);
+            if (tvFormula != null) tvFormula.setVisibility(View.GONE);
+            // 3. 按钮高亮
+            btnAuto.setTextColor(0xFF0C0E12);
+            btnAuto.setBackground(roundBg(C_ACCENT, 20));
+            // 4. 首次进入读规则，再叠面板
+            ensureAutoPanel();
+            rebuildAutoList();
+            if (autoRules == null) loadAutoRules();
+        } else {
+            cv.setBoardOnly(false);
+            if (toolsBar != null) toolsBar.setVisibility(View.VISIBLE);
+            if (zoomBarV != null) zoomBarV.setVisibility(View.VISIBLE);
+            if (tvLegend != null) tvLegend.setVisibility(View.VISIBLE);
+            if (tvFormula != null) tvFormula.setVisibility(View.VISIBLE);
+            btnAuto.setTextColor(C_TEXT);
+            btnAuto.setBackground(roundBg(0xFF20242D, 20));
+            if (autoPanel != null) autoPanel.setVisibility(View.GONE);
+        }
+    }
+
+    /**
+     * 读规则。
+     * 注意：App 进程读不到 /data/system（目录权限 700 root），
+     * 所以必须走 root cat，拿到文本再用 RuleStore.parse 解析。
+     * root 调用会阻塞，因此放到后台线程，读完回主线程刷列表。
+     */
+    private void loadAutoRules() {
+        // 先给个空表，避免界面卡在 null 上
+        if (autoRules == null) autoRules = new java.util.ArrayList<Rule>();
+        new Thread(new Runnable() {
+            public void run() {
+                final String text = runRoot("cat " + RuleStore.CONF_RULES + " 2>/dev/null");
+                ui.post(new Runnable() {
+                    public void run() {
+                        autoRules = RuleStore.parse(text == null ? "" : text);
+                        rebuildAutoList();
+                    }
+                });
+            }
+        }).start();
+    }
+
+    /** 把规则写回 /data/system。App 没有直接写权限，走 root */
+    private boolean saveAutoRules() {
+        if (autoRules == null) return false;
+        final String text = RuleStore.dump(autoRules);
+        new Thread(new Runnable() {
+            public void run() { writeRoot(RuleStore.CONF_RULES, text); }
+        }).start();
+        return true;
+    }
+
+    /** 建自动面板容器，并叠到图表卡片上（透明底，底板透出来） */
+    private void ensureAutoPanel() {
+        if (chartCard == null) return;
+        if (autoPanel == null) {
+            ScrollView sv = new ScrollView(this);
+            sv.setFillViewport(true);
+            sv.setVerticalScrollBarEnabled(false);
+            autoPanel = new LinearLayout(this);
+            autoPanel.setOrientation(LinearLayout.VERTICAL);
+            autoPanel.setPadding(dp(10), dp(46), dp(10), dp(10));
+            // 透明：让下面的网格底板显示出来
+            autoPanel.setBackgroundColor(Color.TRANSPARENT);
+            sv.addView(autoPanel, new FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+            chartCard.addView(sv, new FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        }
+        autoPanel.setVisibility(View.VISIBLE);
+    }
+
+    /** 重绘自动页的卡片列表 */
+    private void rebuildAutoList() {
+        if (autoPanel == null) return;
+        autoPanel.removeAllViews();
+
+        // 顶部：标题 + 新建按钮
+        LinearLayout head = new LinearLayout(this);
+        head.setOrientation(LinearLayout.HORIZONTAL);
+        head.setGravity(Gravity.CENTER_VERTICAL);
+
+        TextView tv = new TextView(this);
+        tv.setText("自动化规则");
+        tv.setTextColor(C_TEXT);
+        tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f);
+        tv.setTypeface(Typeface.DEFAULT_BOLD);
+        LinearLayout.LayoutParams tlp = new LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        head.addView(tv, tlp);
+
+        Button btnNew = pill("＋ 新建", true, new View.OnClickListener() {
+            public void onClick(View v) { editRule(null); }
+        });
+        head.addView(btnNew, new LinearLayout.LayoutParams(dp(88), dp(32)));
+        autoPanel.addView(head);
+
+        if (autoRules == null) loadAutoRules();
+        if (autoRules.isEmpty()) {
+            TextView empty = new TextView(this);
+            empty.setText("还没有规则。\n点「＋ 新建」，设一条「什么情况下、怎么管亮度」。");
+            empty.setTextColor(C_DIM);
+            empty.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
+            empty.setLineSpacing(dp(4), 1f);
+            empty.setPadding(dp(4), dp(16), dp(4), 0);
+            autoPanel.addView(empty);
+            return;
+        }
+
+        for (int i = 0; i < autoRules.size(); i++) {
+            final Rule r = autoRules.get(i);
+            autoPanel.addView(ruleCard(r));
+        }
+    }
+
+    /** 一条规则在列表里的卡片 */
+    private View ruleCard(final Rule r) {
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        // 半透明深底：叠在网格底板上仍能看清文字，又不把底板完全遮死
+        box.setBackground(roundBg(0xE6181C24, 12));
+        box.setPadding(dp(10), dp(8), dp(10), dp(8));
+        LinearLayout.LayoutParams blp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        blp.topMargin = dp(8);
+        box.setLayoutParams(blp);
+
+        // 第一行：名字 + 开关
+        LinearLayout line1 = new LinearLayout(this);
+        line1.setOrientation(LinearLayout.HORIZONTAL);
+        line1.setGravity(Gravity.CENTER_VERTICAL);
+
+        TextView nm = new TextView(this);
+        nm.setText(r.name == null || r.name.length() == 0 ? autoName(r) : r.name);
+        nm.setTextColor(r.enabled ? C_TEXT : C_DIM);
+        nm.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
+        nm.setTypeface(Typeface.DEFAULT_BOLD);
+        nm.setSingleLine(true);
+        quad(nm);
+        line1.addView(nm, new LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        Button sw = pill(r.enabled ? "已开" : "已关", r.enabled, new View.OnClickListener() {
+            public void onClick(View v) {
+                r.enabled = !r.enabled;
+                saveAutoRules();
+                rebuildAutoList();
+            }
+        });
+        line1.addView(sw, new LinearLayout.LayoutParams(dp(56), dp(28)));
+        box.addView(line1);
+
+        // 第二行：条件描述
+        TextView cd = new TextView(this);
+        cd.setText("当 " + autoCondDesc(r));
+        cd.setTextColor(C_DIM);
+        cd.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f);
+        cd.setTypeface(Typeface.MONOSPACE);
+        cd.setPadding(0, dp(3), 0, 0);
+        box.addView(cd);
+
+        // 第三行：动作描述
+        TextView ad = new TextView(this);
+        ad.setText("就 " + autoActDesc(r));
+        ad.setTextColor(0xFF9AC7FF);
+        ad.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f);
+        ad.setTypeface(Typeface.MONOSPACE);
+        ad.setPadding(0, dp(1), 0, 0);
+        box.addView(ad);
+
+        // 第四行：编辑 / 删除
+        LinearLayout line4 = new LinearLayout(this);
+        line4.setOrientation(LinearLayout.HORIZONTAL);
+        line4.setPadding(0, dp(6), 0, 0);
+
+        Button ed = pill("编辑", false, new View.OnClickListener() {
+            public void onClick(View v) { editRule(r); }
+        });
+        addPill(line4, ed, 1f);
+
+        Button del = pill("删除", false, new View.OnClickListener() {
+            public void onClick(View v) { confirmDeleteRule(r); }
+        });
+        del.setTextColor(C_RED);
+        addPill(line4, del, 1f);
+        box.addView(line4);
+
+        return box;
+    }
+
+    /** 规则没写名字时自动生成一个，比如「夜间 · 切方案」 */
+    private String autoName(Rule r) {
+        String c = r.conds.isEmpty() ? "任意" : autoCondDesc(r);
+        return c.length() > 12 ? c.substring(0, 12) : c;
+    }
+
+    /** 条件拼成一句人话 */
+    private String autoCondDesc(Rule r) {
+        if (r.conds.isEmpty()) return "（没设条件）";
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < r.conds.size(); i++) {
+            if (i > 0) sb.append(r.matchAll ? " 且 " : " 或 ");
+            sb.append(AutoRegistry.condDesc(r.conds.get(i)));
+        }
+        return sb.toString();
+    }
+
+    /** 动作拼成一句人话 */
+    private String autoActDesc(Rule r) {
+        if (r.acts.isEmpty()) return "（没设动作，不会生效）";
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < r.acts.size(); i++) {
+            if (i > 0) sb.append("；");
+            sb.append(AutoRegistry.actDesc(r.acts.get(i)));
+        }
+        return sb.toString();
+    }
+
+    private void confirmDeleteRule(final Rule r) {
+        new AlertDialog.Builder(this)
+                .setTitle("删除规则")
+                .setMessage("确定删除「" + (r.name == null || r.name.length() == 0 ? autoName(r) : r.name) + "」？")
+                .setNegativeButton("取消", null)
+                .setPositiveButton("删除", new DialogInterface.OnClickListener() {
+                    public void onClick(DialogInterface d, int w) {
+                        autoRules.remove(r);
+                        saveAutoRules();
+                        rebuildAutoList();
+                        toastTop("已删除");
+                    }
+                }).show();
+    }
+
+    /** 编辑/新建规则。传 null 为新建 */
+    private void editRule(final Rule src) {
+        if (autoRules == null) loadAutoRules();
+        final boolean isNew = (src == null);
+        final Rule r = isNew ? newRule() : src;
+        final RuleEditDialog dlg = new RuleEditDialog(this, r, isNew);
+        dlg.setAllowSlots(profileSlotNames());
+        dlg.setListener(new RuleEditDialog.Listener() {
+            public void onDone(Rule out) {
+                if (isNew) autoRules.add(out);
+                saveAutoRules();
+                rebuildAutoList();
+                toastTop(isNew ? "已新建" : "已保存");
+            }
+        });
+        dlg.show();
+    }
+
+    /** 造一条空规则：默认命中所有、不带任何条件与动作 */
+    private Rule newRule() {
+        Rule r = new Rule();
+        r.id = RuleStore.newId(autoRules);
+        r.priority = 0;
+        r.enabled = true;
+        r.matchAll = true;
+        return r;
+    }
+
+    /** 读方案槽名字，供「切方案」动作选择 */
+    private java.util.List<String> profileSlotNames() {
+        java.util.List<String> out = new java.util.ArrayList<String>();
+        for (int i = 0; i < PROFILE_SLOTS; i++) {
+            String nm = profileName(i);
+            out.add(nm == null || nm.length() == 0 ? ("方案槽 " + (i + 1)) : nm);
+        }
+        return out;
+    }
+
+    /** 统一给中文标题禁用自动大写字形，避免界面出现全大写 */
+    private void quad(TextView t) {
+        if (Build.VERSION.SDK_INT >= 21) t.setAllCaps(false);
     }
 
     /** 当前打开的方案弹窗；非空时禁止再开新的，避免叠窗 */
@@ -2259,9 +2743,9 @@ public class CurveActivity extends Activity implements CurveView.Listener, Senso
         // （旧版 hook 只写一次心跳，单纯看心跳会误报成“未注入”）
         long now = System.currentTimeMillis();
         long ttl = 30L * 60L * 1000L;
-        File hb = new File("/data/system/brightcurve_hook.txt");
+        File hb = new File("/data/system/brightness_hook.txt");
         if (hb.exists() && hb.canRead() && now - hb.lastModified() < ttl) return true;
-        File hit = new File("/data/system/brightcurve_hit.txt");
+        File hit = new File("/data/system/brightness_hit.txt");
         if (hit.exists() && hit.canRead() && now - hit.lastModified() < ttl) return true;
         return false;
     }
@@ -2511,7 +2995,7 @@ public class CurveActivity extends Activity implements CurveView.Listener, Senso
     }
 
     // ---------- 配置 ----------
-    private static final String PREVIEW = "/data/system/brightcurve_preview.conf";
+    private static final String PREVIEW = "/data/system/brightness_preview.conf";
     /** 内置默认值版本：变更默认曲线时 +1，旧草稿自动作废 */
     private static final int DEFAULTS_VER = 2;
 
@@ -2702,7 +3186,7 @@ public class CurveActivity extends Activity implements CurveView.Listener, Senso
         new Thread(new Runnable() {
             public void run() {
                 // 只写 hook 真正会读的 /data/system，且走 stdin（cp 在本机必失败）
-                boolean ok = writeRoot("/data/system/brightcurve.conf", conf);
+                boolean ok = writeRoot("/data/system/brightness.conf", conf);
                 if (ok) rmRoot(PREVIEW);
                 ui.post(new Runnable() {
                     public void run() {
@@ -2761,15 +3245,24 @@ public class CurveActivity extends Activity implements CurveView.Listener, Senso
         return runRoot("rm -f " + path) != null;
     }
 
+    /**
+     * 执行 root 命令并取标准输出。
+     *
+     * 必须按字节读、保留换行：早先用 readLine() 拼接会把多行粘成一行，
+     * 读槽文件时 "active=xx" 就不再是行首，导致「当前生效方案」永远读不到。
+     */
     private String runRoot(String cmd) {
         try {
             Process p = Runtime.getRuntime().exec(new String[]{"su", "-c", cmd});
-            BufferedReader br = new BufferedReader(new InputStreamReader(p.getInputStream()));
-            StringBuilder sb = new StringBuilder();
-            String l;
-            while ((l = br.readLine()) != null) sb.append(l);
-            br.close();
-            return p.waitFor() == 0 ? sb.toString() : null;
+            java.io.ByteArrayOutputStream bos = new java.io.ByteArrayOutputStream();
+            java.io.InputStream in = p.getInputStream();
+            byte[] buf = new byte[4096];
+            int n;
+            while ((n = in.read(buf)) > 0) bos.write(buf, 0, n);
+            in.close();
+            int code = p.waitFor();
+            if (code != 0 && bos.size() == 0) return null;
+            return new String(bos.toByteArray(), "UTF-8");
         } catch (Throwable t) {
             return null;
         }

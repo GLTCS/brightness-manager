@@ -5,6 +5,11 @@ import java.io.File;
 import java.io.FileReader;
 import java.util.ArrayList;
 
+import com.operit.lspfix.brightness.auto.AutoEngine;
+import com.operit.lspfix.brightness.auto.AutoRuntime;
+import com.operit.lspfix.brightness.auto.AutoState;
+import com.operit.lspfix.brightness.auto.RuleStore;
+
 import de.robv.android.xposed.IXposedHookLoadPackage;
 import de.robv.android.xposed.XC_MethodHook;
 import de.robv.android.xposed.XposedBridge;
@@ -14,7 +19,7 @@ import de.robv.android.xposed.callbacks.XC_LoadPackage;
 /**
  * 自动亮度曲线接管：lux -> nits 多点曲线（PCHIP 平滑），支持 abs / delta 两种模式。
  * 配置文件（纯文本，首个可读即生效）：
- *   /data/system/brightcurve.conf
+ *   /data/system/brightness.conf
  *   /data/local/tmp/brightcurve.conf
  *   /data/adb/lspfix/brightcurve.conf
  * 格式：
@@ -27,12 +32,18 @@ public class BrightnessHook implements IXposedHookLoadPackage {
 
     private static final String TAG = "LSPBrightFix";
 
-    private static final String PREVIEW = "/data/system/brightcurve_preview.conf";
+    private static final String PREVIEW = "/data/system/brightness_preview.conf";
 
+    /**
+     * 配置查找顺序：新名优先，旧名当兜底。
+     * 旧名是为「升级后 App 还没来得及跑迁移」这一小段窗口准备的，
+     * 迁移完成后旧文件会被删掉，这几项自然失效，不留长期垃圾。
+     */
     private static final String[] CONFS = new String[]{
-            "/data/system/brightcurve.conf",
-            "/data/local/tmp/brightcurve.conf",
-            "/data/adb/lspfix/brightcurve.conf"
+            "/data/system/brightness.conf",
+            "/data/system/brightcurve.conf",          // 旧名兜底，迁移后消失
+            "/data/local/tmp/brightcurve.conf",       // 历史手工调试路径
+            "/data/adb/lspfix/brightcurve.conf"       // 历史 Magisk 路径
     };
 
     // 本机 displayconfig 校准表（brightness -> nits），反射失败时的兜底
@@ -89,13 +100,21 @@ public class BrightnessHook implements IXposedHookLoadPackage {
     private static volatile float[] SYS_M = null;
     private static volatile boolean SYS_READY = false;
 
-    // 内置兜底：系统原生九点曲线（实测 framework-res，lux -> 亮度档位）
-    private static final float[] NATIVE_LUX = new float[]{0f, 10f, 50f, 100f, 220f, 420f, 1500f, 3000f, 5000f};
-    private static final float[] NATIVE_BRI = new float[]{10f, 60f, 96f, 118f, 127f, 145f, 159f, 199f, 255f};
+    /** 自动化规则引擎。每轮 watcher 驱动一次 */
+    private static final AutoEngine AUTO = new AutoEngine();
+    /** 上一轮规则是否命中过（用于判定需要重算） */
+    private static volatile boolean AUTO_APPLIED_LAST = false;
 
-    private static final String HEARTBEAT = "/data/system/brightcurve_hook.txt";
-    private static final String HIT = "/data/system/brightcurve_hit.txt";
-    private static final String CONF_MAIN = "/data/system/brightcurve.conf";
+
+    private static final String HEARTBEAT = "/data/system/brightness_hook.txt";
+    private static final String HIT = "/data/system/brightness_hit.txt";
+    private static final String CONF_MAIN = "/data/system/brightness.conf";
+    /** 方案槽目录，由界面导出 slotN.conf */
+    private static final String SLOT_DIR = "/data/system/brightness_slots";
+    /** 旧槽目录，仅作兼容兜底；迁移后即空 */
+    private static final String SLOT_DIR_OLD = "/data/system/brightcurve_slots";
+    /** 上一个已载入的方案槽，-1 表示当前用的是主方案 */
+    private static volatile int lastSlot = -1;
     private static volatile long lastHitTs = 0L;
 
     @Override
@@ -136,11 +155,14 @@ public class BrightnessHook implements IXposedHookLoadPackage {
                                     ABC_INST = param.thisObject;
                                 }
                                 if (!SYS_READY) {
-                                    if (exportSystemCurve() == null)
-                                        loadSysCurve(ABC_INST != null ? ABC_INST : param.thisObject);
+                                    Object inst2 = ABC_INST != null ? ABC_INST : param.thisObject;
+                                    if (exportSystemCurve(inst2) == null) loadSysCurve(inst2);
                                 }
                                 maybeReload();
                                 if (!ENABLED || !HAS_CURVE) return;
+                                // 规则层可能要求暂停模块或交还原生亮度，这两种都不覆盖系统值
+                                AutoRuntime AR = AutoRuntime.I;
+                                if (AR.disabled || !AR.intervene) return;
                                 Object r = param.getResult();
                                 if (!(r instanceof Float)) return;
                                 float v = (Float) r;
@@ -150,9 +172,17 @@ public class BrightnessHook implements IXposedHookLoadPackage {
                                 float lux = readLux(param.thisObject);
                                 if (lux < 0f) return;
                                 float out;
-                                if (ABS) {
+                                // 规则可以强行指定模式，优先于配置文件
+                                boolean useAbs = ABS;
+                                if (AR.modeOverride() == 1) useAbs = false;
+                                else if (AR.modeOverride() == 0) useAbs = true;
+                                if (useAbs) {
                                     out = evalCurve(lux) / 255f;
                                 } else {
+                                    // 偏移必须基于真机曲线，拿不到就放弃本次接管（保持系统值）
+                                    if (!offsetUsable()) {
+                                        return;
+                                    }
                                     float dv = HAS_DELTA ? evalDelta(lux) : DELTA_VALUE;
                                     if (dv < -50f) dv = -50f;
                                     if (dv > 255f) dv = 255f;
@@ -162,6 +192,11 @@ public class BrightnessHook implements IXposedHookLoadPackage {
                                 }
                                 if (out < 0f) out = 0f;
                                 if (out > 1f) out = 1f;
+                                // 规则加工：固定亮度 / 叠加偏移 / 夹上下限。
+                                // 这一层必须与触发重算那条路径保持一致，
+                                // 否则系统每次自适应重算都会把规则值覆盖掉。
+                                float shaped = AR.shape(out * 255f);
+                                out = shaped / 255f;
                                 param.setResult(out);
                                 writeHit(lux, v, out);
                             } catch (Throwable t) {
@@ -193,7 +228,7 @@ public class BrightnessHook implements IXposedHookLoadPackage {
                     + "\nmode=" + (ABS ? "abs" : "delta")
                     + "\ncurve=" + HAS_CURVE
                     + "\ndelta=" + HAS_DELTA
-                    + "\n";
+                    + "\nsyscurve=" + (SYS_READY ? "real" : "builtin") + "\n";
             java.io.FileOutputStream out = new java.io.FileOutputStream(HEARTBEAT, false);
             out.write(s.getBytes("UTF-8"));
             out.close();
@@ -470,58 +505,132 @@ public class BrightnessHook implements IXposedHookLoadPackage {
 
     /**
      * 从 DisplayDeviceConfig 读真实的 lux->brightness 曲线（真机曲线，不是内置兜底表），
-     * 写 /data/system/brightcurve_system.conf 供 UI 生成快照，并直接设为 SYS_*。
+     * 写 /data/system/brightness_system.conf 供 UI 生成快照，并直接设为 SYS_*。
      *
      * 回传：成功时返回 {xs, ys}（ys 为 0~255 档位），失败返回 null。
      */
-    private static float[][] exportSystemCurve() {
+    /**
+     * 读取真实系统亮度曲线（lux -> 0~1 亮度）。
+     *
+     * 历史问题（本次修正）：
+     *   旧实现反射 DisplayDeviceConfig 的静态字段 mDisplayDeviceConfig，
+     *   但 AOSP 14/15/16 均不存在该字段（只有 create() 系列静态工厂），
+     *   因此这段代码在包括本机在内的所有机型上必定失败。
+     *   叠加 loadSysCurve 把 getCurve() 返回的 Pair 当成 float[] 解包，
+     *   两条路全断，模块一直在用内置兜底表算偏移基准。
+     *
+     * 现策略：从 AutomaticBrightnessController.mCurrentBrightnessMapper 取
+     * BrightnessConfiguration.getCurve()，正确解包 Pair(lux[], nits[])，
+     * 再把 nits 转成 0~1 亮度。三个版本的类/方法均实测存在。
+     *
+     * 返回 {lux[], brightness[]}（亮度 0~1），失败返回 null。
+     */
+    private static float[][] exportSystemCurve(Object abc) {
         try {
-            Class<?> ddc = XposedHelpers.findClass("com.android.server.display.DisplayDeviceConfig", null);
-            Object inst = XposedHelpers.getStaticObjectField(ddc, "mDisplayDeviceConfig");
-            if (inst == null) return null;
+            Object mapper = null;
+            if (abc != null) {
+                try { mapper = XposedHelpers.getObjectField(abc, "mCurrentBrightnessMapper"); }
+                catch (Throwable ignored) {}
+            }
+            if (mapper == null && ABC_INST != null) {
+                try { mapper = XposedHelpers.getObjectField(ABC_INST, "mCurrentBrightnessMapper"); }
+                catch (Throwable ignored) {}
+            }
+            if (mapper == null) return null;
 
-            float[] lux = (float[]) XposedHelpers.getObjectField(inst, "mBrightnessLevelsLux");
-            float[] nits = (float[]) XposedHelpers.getObjectField(inst, "mBrightnessLevelsNits");
-            if (lux == null || nits == null || lux.length < 2) return null;
+            Object def = XposedHelpers.callMethod(mapper, "getDefaultConfig");
+            if (def == null) return null;
+            Object cvObj = XposedHelpers.callMethod(def, "getCurve");
+            if (cvObj == null) return null;
 
-            // nits -> brightness 查表
-            float[] mapB = (float[]) XposedHelpers.getObjectField(inst, "mBrightness");
-            float[] mapN = (float[]) XposedHelpers.getObjectField(inst, "mNits");
-            if (mapB == null || mapN == null) return null;
+            float[] lux = null, nits = null;
+            // 正牌返回：android.util.Pair<float[], float[]>，first=lux，second=nits
+            try {
+                Object f = XposedHelpers.getObjectField(cvObj, "first");
+                Object sec = XposedHelpers.getObjectField(cvObj, "second");
+                if (f instanceof float[] && sec instanceof float[]) {
+                    lux = (float[]) f;
+                    nits = (float[]) sec;
+                }
+            } catch (Throwable ignored) {}
+            // 兼容极少数直接返回一维交错数组的实现 {lux0,nits0,lux1,nits1,...}
+            if ((lux == null || nits == null) && cvObj instanceof float[]) {
+                float[] flat = (float[]) cvObj;
+                if (flat.length >= 4 && flat.length % 2 == 0) {
+                    int m = flat.length / 2;
+                    lux = new float[m];
+                    nits = new float[m];
+                    for (int i = 0; i < m; i++) {
+                        lux[i] = flat[i * 2];
+                        nits[i] = flat[i * 2 + 1];
+                    }
+                }
+            }
+            if (lux == null || nits == null || lux.length < 2 || lux.length != nits.length) return null;
 
             int n = lux.length;
-            float[] bb = new float[n];
+            // 先尝试类自带的 nits -> 亮度换算，失败再按最大 nits 归一
+            float maxNits = 0f;
+            for (int i = 0; i < n; i++) if (nits[i] > maxNits) maxNits = nits[i];
+            if (maxNits <= 0f) return null;
+
+            float[] ys = new float[n];
+            for (int i = 0; i < n; i++) {
+                float v = nitsToBrightness01(mapper, nits[i]);
+                if (v < 0f) v = nits[i] / maxNits;
+                ys[i] = Math.max(0f, Math.min(1f, v));
+            }
+
+            float[] mm = pchipSlopes(lux, ys);
+            if (mm == null) return null;
+            SYS_X = lux.clone();
+            SYS_Y = ys;
+            SYS_M = mm;
+            SYS_READY = true;
+
+            // 让内置 nits 表跟着真机数据走，避免其它换算再用错基准
+            if (maxNits > 0f) {
+                RN = new float[]{0f, maxNits};
+                RB = new float[]{0f, 1f};
+            }
+
             StringBuilder sb = new StringBuilder();
-            sb.append("points=");
             for (int i = 0; i < n; i++) {
                 if (i > 0) sb.append(',');
-                float b = nitsToBrightVia(nits[i], mapN, mapB) * 255f;
-                bb[i] = b;
-                sb.append(fmtNum(lux[i])).append(':').append(fmtNum(b));
+                sb.append(fmtNum(lux[i])).append(':').append(fmtNum(ys[i] * 255f));
             }
-            sb.append('\n');
-
-            java.io.FileOutputStream out = new java.io.FileOutputStream(
-                    "/data/system/brightcurve_system.conf", false);
-            out.write(sb.toString().getBytes("UTF-8"));
-            out.close();
             try {
-                Runtime.getRuntime().exec(new String[]{"chmod", "644", "/data/system/brightcurve_system.conf"}).waitFor();
+                java.io.FileOutputStream out = new java.io.FileOutputStream(
+                        "/data/system/brightness_system.conf", false);
+                out.write(("points=" + sb + "\n").getBytes("UTF-8"));
+                out.close();
+                Runtime.getRuntime().exec(new String[]{"chmod", "644", "/data/system/brightness_system.conf"}).waitFor();
             } catch (Throwable ignored) {}
-            // 真机曲线才是权威：直接明文设为 SYS_*，内置表只做后备
-            float[] mm = pchipSlopes(lux, bb);
-            if (mm != null) {
-                SYS_X = lux.clone();
-                SYS_Y = bb;
-                SYS_M = mm;
-                SYS_READY = true;
-            }
-            XposedBridge.log(TAG + ": exported system curve " + sb.toString().trim());
-            return new float[][]{lux.clone(), bb};
+            XposedBridge.log(TAG + ": sysCurve(mapper) " + sb);
+            return new float[][]{lux.clone(), ys};
         } catch (Throwable t) {
             XposedBridge.log(TAG + ": export system curve fail " + t);
             return null;
         }
+    }
+
+    /**
+     * nits -> 0~1 亮度。
+     * Android 14 方法名是 convertToFloatScale，15/16 改名为 getBrightnessFromNits，
+     * 两版都试，避免因版本差异拿不到曲线。失败返回 -1。
+     */
+    private static float nitsToBrightness01(Object mapper, float nits) {
+        String[] names = new String[]{"convertToFloatScale", "getBrightnessFromNits"};
+        for (int i = 0; i < names.length; i++) {
+            try {
+                Object o = XposedHelpers.callMethod(mapper, names[i], nits);
+                if (o instanceof Number) {
+                    float v = ((Number) o).floatValue();
+                    if (!Float.isNaN(v) && v >= 0f && v <= 2f) return v;
+                }
+            } catch (Throwable ignored) {}
+        }
+        return -1f;
     }
 
     private static float nitsToBrightVia(float nits, float[] mapN, float[] mapB) {
@@ -567,7 +676,7 @@ public class BrightnessHook implements IXposedHookLoadPackage {
      */
     private static void dbg(String msg) {
         try {
-            java.io.FileOutputStream o = new java.io.FileOutputStream("/data/system/brightcurve_dbg.txt", true);
+            java.io.FileOutputStream o = new java.io.FileOutputStream("/data/system/brightness_dbg.txt", true);
             o.write((System.currentTimeMillis() + " " + msg + "\n").getBytes("UTF-8"));
             o.close();
         } catch (Throwable ignored) {}
@@ -583,6 +692,10 @@ public class BrightnessHook implements IXposedHookLoadPackage {
     private static void triggerRecompute() {
         Object abc = pickActive();
         if (abc == null) { dbg("recompute: abc=null"); return; }
+        // 规则里可能把模块暂停，或者把亮度交还原生。这两种都不再写字段
+        AutoRuntime AR = AutoRuntime.I;
+        if (AR.disabled) { dbg("recompute: 规则暂停模块，跳过"); return; }
+        if (!AR.intervene) { dbg("recompute: 规则要求交还原生亮度，跳过"); return; }
         // 9.7：用 luxValidOf 而非裸 getBooleanField，并记录实例池，防止抓错实例后静默失效
         boolean valid = luxValidOf(abc);
         float lux = readLux(abc);
@@ -599,7 +712,11 @@ public class BrightnessHook implements IXposedHookLoadPackage {
         if (valid && lux >= 0f) {
             try {
                 float out;
-                if (ABS) {
+                // 规则可以强行指定模式，优先于配置文件
+                boolean useAbs = ABS;
+                if (AR.modeOverride() == 1) useAbs = false;
+                else if (AR.modeOverride() == 0) useAbs = true;
+                if (useAbs) {
                     out = evalCurve(lux) / 255f;
                 } else {
                     float dv = HAS_DELTA ? evalDelta(lux) : DELTA_VALUE;
@@ -609,6 +726,14 @@ public class BrightnessHook implements IXposedHookLoadPackage {
                 }
                 if (out < 0f) out = 0f;
                 if (out > 1f) out = 1f;
+                // 规则加工：固定亮度 / 叠加偏移 / 夹上下限。
+                // 24 日新增：这一层不碰任何系统设置，只改模块自己算出来的值
+                float shaped = AR.shape(out * 255f);
+                if (shaped != out * 255f) {
+                    dbg("规则加工 " + (out * 255f) + " -> " + shaped
+                            + " fixed=" + AR.fixed + " offset=" + AR.offset);
+                    out = shaped / 255f;
+                }
                 XposedHelpers.setFloatField(abc, "mScreenAutoBrightness", out);
                 dbg("force set mScreenAutoBrightness=" + out);
                 Object cb = XposedHelpers.getObjectField(abc, "mCallbacks");
@@ -645,9 +770,64 @@ public class BrightnessHook implements IXposedHookLoadPackage {
                         }
                         if (!SYS_READY) {
                             // 优先级：DisplayDeviceConfig 真机曲线 > 反射 mapper 默认配置 > 内置表
-                            if (exportSystemCurve() == null) loadSysCurve(abc);
+                            if (exportSystemCurve(abc) == null) loadSysCurve(abc);
                         }
-                        boolean changed = reloadConfig(false);
+                        // 驱动自动化规则。变化了就立刻重算，不用等配置变
+                        boolean autoChanged = false;
+                        try {
+                            AutoState st = AutoRuntime.snapshot(readLux(abc), -1f);
+                            autoChanged = AUTO.tick(st, AutoRuntime.I, RuleStore.CONF_RULES);
+                            if (autoChanged) {
+                                AutoRuntime R = AutoRuntime.I;
+                                dbg("auto changed rules=" + AUTO.rules().size()
+                                        + " disabled=" + R.disabled + " intervene=" + R.intervene
+                                        + " offset=" + R.offset + " fixed=" + R.fixed
+                                        + " lo=" + R.clampLo + " hi=" + R.clampHi
+                                        + " mode=" + R.modeOverride());
+                            }
+                        } catch (Throwable t) { dbg("auto tick fail " + t); }
+                        // 切方案：命中集合变化后，把对应槽文件载入生效配置。
+                        // 早期只把槽号记在 AutoRuntime.slot 里，没有真正的加载动作，
+                        // 导致「切方案」永远不会生效。
+                        try {
+                            int want = AutoRuntime.I.slot;
+                            if (want != lastSlot) {
+                                if (want >= 0) {
+                                    // 只读槽文件、在内存里应用。不写磁盘：
+                                    // hook 是 uid=1000，brightness.conf 属主 root/644，写必失败。
+                                    // 持久化由 App 侧负责（它有 root 通道）。
+                                    String conf = AutoRuntime.readSlotAsConf(want, SLOT_DIR);
+                                    if (conf == null) conf = AutoRuntime.readSlotAsConf(want, SLOT_DIR_OLD);
+                                    boolean ok = false;
+                                    if (conf != null) {
+                                        try {
+                                            parseConfText(conf);
+                                            // 让 reloadConfig 知道内存已换过，避免下一轮被磁盘旧内容覆盖
+                                            confMtime = Long.MIN_VALUE;
+                                            ok = true;
+                                        } catch (Throwable t) { dbg("切方案解析失败 " + t); }
+                                    }
+                                    lastSlot = ok ? want : -1;
+                                    dbg("切方案 slot=" + want + " ok=" + ok);
+                                } else {
+                                    lastSlot = -1;
+                                }
+                            }
+                        } catch (Throwable t) { dbg("slot load fail " + t); }
+                        // 切方案成功时 confMtime 已被置为 MIN_VALUE，
+                        // reloadConfig 会重新从磁盘读一遍把内存覆盖掉，这里要避免：
+                        // 若刚切过方案，本轮跳过 reload，保持槽内容生效。
+                        boolean changed = false;
+                        if (confMtime != Long.MIN_VALUE) {
+                            changed = reloadConfig(false);
+                        } else {
+                            // 从下一轮开始恢复正常磁盘监听：把 mtime 重新对齐磁盘
+                            confMtime = lastMtimeOf(CONF_MAIN);
+                        }
+                        if (autoChanged && !changed) {
+                            dbg("规则命中变化，主动重算");
+                            triggerRecompute();
+                        }
                         if (changed) {
                             dbg("watch reload changed confPath=" + confPath + " mtime=" + confMtime + " delta=" + HAS_DELTA + " curve=" + HAS_CURVE + " mode=" + (ABS?"abs":"delta"));
                             triggerRecompute();
@@ -667,21 +847,24 @@ public class BrightnessHook implements IXposedHookLoadPackage {
     }
 
     /** 系统原生曲线在 lux 处的亮度（0~1），不含用户调整量 */
+    /**
+     * 偏移模式是否可用。
+     *
+     * 偏移的语义是“在系统原生亮度上加一个量”，基数必须来自真机曲线。
+     * 拿不到真机曲线时若退到内置表，基数完全不对（不同机型 lux->亮度 差异极大），
+     * 用户会得到一个“看起来正常、实际静默算错”的亮度。
+     * 因此宁可不做：读不到就不偏移，并在心跳里标 builtin 供排查。
+     */
+    private static boolean offsetUsable() {
+        return SYS_X != null && SYS_Y != null && SYS_M != null && SYS_READY;
+    }
+
     private static float sysBaseBrightness(float lux) {
         float[] xs = SYS_X, ys = SYS_Y, ms = SYS_M;
         if (xs == null || ys == null || ms == null || xs.length < 2) {
-            // 反射拿不到时用内置原生表兜底，保证偏移模式基数不被系统学习量污染
-            int n0 = NATIVE_LUX.length;
-            if (lux <= NATIVE_LUX[n0 - 1]) {
-                for (int i = 0; i < n0 - 1; i++) {
-                    if (lux <= NATIVE_LUX[i + 1]) {
-                        float t = (lux - NATIVE_LUX[i]) / Math.max(1e-3f, NATIVE_LUX[i + 1] - NATIVE_LUX[i]);
-                        float b = NATIVE_BRI[i] + (NATIVE_BRI[i + 1] - NATIVE_BRI[i]) * t;
-                        return Math.max(0f, Math.min(1f, b / 255f));
-                    }
-                }
-            }
-            return 1f;
+            // 不应走到这里：偏移前已用 offsetUsable() 拦过。
+            // 保留 -1 作为“无法计算”的显式信号，避免静默套用别的机型的表。
+            return -1f;
         }
         int n = xs.length;
         if (lux <= xs[0]) return ys[0];
@@ -704,52 +887,9 @@ public class BrightnessHook implements IXposedHookLoadPackage {
         return val;
     }
 
-    /** 读系统默认亮度配置曲线（nits 域），再用 convertToFloatScale 转成 0~1 亮度 */
+    /** 兼容旧调用点：统一走 exportSystemCurve，避免两份实现各自失修 */
     private static void loadSysCurve(Object abc) {
-        try {
-            Object mapper = XposedHelpers.getObjectField(abc, "mCurrentBrightnessMapper");
-            if (mapper == null) return;
-            Object def = XposedHelpers.callMethod(mapper, "getDefaultConfig");
-            if (def == null) return;
-            Object cvObj = XposedHelpers.callMethod(def, "getCurve");
-            if (!(cvObj instanceof float[])) return;
-            float[] curve = (float[]) cvObj;
-            if (curve.length < 4) return;
-            int n = curve.length / 2;
-            float[] xs = new float[n];
-            float[] ys = new float[n];
-            for (int i = 0; i < n; i++) {
-                xs[i] = curve[i * 2];
-                float nits = curve[i * 2 + 1];
-                float b = -1f;
-                try {
-                    Object o = XposedHelpers.callMethod(mapper, "convertToFloatScale", nits);
-                    if (o instanceof Float) b = (Float) o;
-                } catch (Throwable ignored) {}
-                ys[i] = (b >= 0f) ? b : (nits / 549.2f);
-            }
-            float[] ms = pchipSlopes(xs, ys);
-            if (ms == null) return;
-            SYS_X = xs;
-            SYS_Y = ys;
-            SYS_M = ms;
-            SYS_READY = true;
-            StringBuilder sb = new StringBuilder();
-            for (int i = 0; i < n; i++) {
-                if (i > 0) sb.append(',');
-                sb.append(fmtNum(xs[i])).append(':').append(fmtNum(ys[i] * 255f));
-            }
-            XposedBridge.log(TAG + ": sysCurve " + sb);
-            try {
-                java.io.FileOutputStream out = new java.io.FileOutputStream(
-                        "/data/system/brightcurve_system.conf", false);
-                out.write(("points=" + sb + "\n").getBytes("UTF-8"));
-                out.close();
-                Runtime.getRuntime().exec(new String[]{"chmod", "644", "/data/system/brightcurve_system.conf"}).waitFor();
-            } catch (Throwable ignored) {}
-        } catch (Throwable t) {
-            XposedBridge.log(TAG + ": loadSysCurve fail " + t);
-        }
+        exportSystemCurve(abc);
     }
 
     private static boolean reloadConfig(boolean force) {
@@ -789,7 +929,34 @@ public class BrightnessHook implements IXposedHookLoadPackage {
         return true;
     }
 
+    /** 取文件最后修改时间；读不到返回 0 */
+    private static long lastMtimeOf(String path) {
+        try {
+            File f = new File(path);
+            return f.exists() ? f.lastModified() : 0L;
+        } catch (Throwable t) {
+            return 0L;
+        }
+    }
+
     private static void parseConf(File f) {
+        StringBuilder sb = new StringBuilder();
+        try {
+            BufferedReader br = new BufferedReader(new FileReader(f));
+            String line;
+            while ((line = br.readLine()) != null) sb.append(line).append('\n');
+            br.close();
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + ": parse read fail " + t);
+            return;
+        }
+        parseConfText(sb.toString());
+    }
+
+    /**
+     * 解析配置文本。切方案时槽内容只存在于内存，不落盘，所以必须有这个入口。
+     */
+    private static void parseConfText(String text) {
         boolean enabled = false;
         boolean abs = true;
         ArrayList<Float> xs = new ArrayList<Float>();
@@ -797,10 +964,9 @@ public class BrightnessHook implements IXposedHookLoadPackage {
         ArrayList<Float> dxs = new ArrayList<Float>();
         ArrayList<Float> dys = new ArrayList<Float>();
         try {
-            BufferedReader br = new BufferedReader(new FileReader(f));
-            String line;
-            while ((line = br.readLine()) != null) {
-                line = line.trim();
+            String[] lines = text == null ? new String[0] : text.split("\n");
+            for (String raw : lines) {
+                String line = raw.trim();
                 if (line.isEmpty() || line.startsWith("#")) continue;
                 int eq = line.indexOf('=');
                 if (eq <= 0) continue;
@@ -842,7 +1008,6 @@ public class BrightnessHook implements IXposedHookLoadPackage {
                     }
                 }
             }
-            br.close();
         } catch (Throwable t) {
             XposedBridge.log(TAG + ": parse fail " + t);
             return;
@@ -904,7 +1069,7 @@ public class BrightnessHook implements IXposedHookLoadPackage {
 
         ABS = abs;
         ENABLED = enabled;
-        XposedBridge.log(TAG + ": reload ok path=" + f.getPath() + " enabled=" + enabled
+        XposedBridge.log(TAG + ": reload ok enabled=" + enabled
                 + " mode=" + (abs ? "abs" : "delta") + " points=" + a.length);
     }
 }

@@ -92,6 +92,9 @@ public class CurveView extends View {
         showBigDelta = show; bigExpect = expect; invalidate();
     }
     private int sel = -1;
+    /** 底板模式：只画网格与坐标轴，不画任何曲线、点、标签。
+     *  用于「自动」页把图表区当底板放规则卡片。 */
+    private boolean boardOnly = false;
 
     private float padL, padR, padT, padB, plotW, plotH, dp;
 
@@ -168,6 +171,14 @@ public class CurveView extends View {
     // ---------- 外部接口 ----------
     public void setListener(Listener l) { listener = l; }
     public void setDelta(boolean d) { delta = d; locked = false; invalidate(); }
+    /** 进入/退出底板模式。进入时一并锁定编辑，避免拖到空底板改坏曲线 */
+    public void setBoardOnly(boolean v) {
+        if (boardOnly == v) return;
+        boardOnly = v;
+        if (v) { locked = true; sel = -1; }
+        invalidate();
+    }
+    public boolean isBoardOnly() { return boardOnly; }
     public boolean isDelta() { return delta; }
     public boolean isLocked() { return locked; }
     public void setLuxMax(float v) { if (v > 1f) luxMax = v; invalidate(); }
@@ -932,15 +943,20 @@ public class CurveView extends View {
         }
 
         // 横网格 + 纵轴刻度
+        // 底版模式（自动页拿这块当背景）不画左侧数字，避免和正文重叠；lux 分布等内容照常
         int yDiv = 5;
         for (int i = 0; i <= yDiv; i++) {
             float v = yMin() + (yMax() - yMin()) * i / yDiv;
             float y = Y(v);
             c.drawLine(padL, y, padL + plotW, y, pGrid);
+            if (boardOnly) continue;
             String s = fmt(v);
             c.drawText(s, padL - 6 * dp - pText.measureText(s), y + 3.5f * dp, pText);
         }
 
+        // 底板模式：网格与坐标轴已经画完，到这里就结束，
+        // 后面的曲线、点、标签、高亮全部跳过（自动页把这块当底版用）
+        if (boardOnly) return;
 
         {
             if (ms != null) {

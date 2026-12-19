@@ -117,7 +117,7 @@ public class CurveSelfTest {
 
     private static String readPreview() {
         try {
-            java.io.File f = new java.io.File("/data/system/brightcurve_preview.conf");
+            java.io.File f = new java.io.File("/data/system/brightness_preview.conf");
             if (!f.exists()) return "(文件不存在)";
             byte[] b = new byte[(int) f.length()];
             java.io.FileInputStream in = new java.io.FileInputStream(f);

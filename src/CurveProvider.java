@@ -36,9 +36,9 @@ public class CurveProvider extends ContentProvider {
     public static final Uri URI_STATUS = Uri.parse("content://" + AUTHORITY + "/status");
 
     /** 临时预览文件：hook 按 mtime 自动重载，写它即生效，删它即还原 */
-    private static final String PREVIEW = "/data/system/brightcurve_preview.conf";
-    private static final String CONF = "/data/system/brightcurve.conf";
-    private static final String API_LOG = "/data/system/brightcurve_api.log";
+    private static final String PREVIEW = "/data/system/brightness_preview.conf";
+    private static final String CONF = "/data/system/brightness.conf";
+    private static final String API_LOG = "/data/system/brightness_api.log";
 
     /** 防护参数 */
     public static final float BRIGHT_MIN = 5f;      // 亮度下限：再低屏幕看不见，容易锁死
