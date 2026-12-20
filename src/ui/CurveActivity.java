@@ -1857,12 +1857,11 @@ public class CurveActivity extends Activity implements CurveView.Listener, Senso
     /** 弹窗里的常驻容器，刷新时只换它的子 View */
     private LinearLayout profileHost = null;
 
-    /** 内容变化后就地替换弹窗内容，不关窗也不开新窗（避免叠窗与闪烁） */
+    /** 内容变化后就地替换弹窗内容；弹窗没开时什么都不做（只刷新缓存，别把窗拉起来） */
     private void refreshProfileDialog() {
         if (profileDialog == null || !profileDialog.isShowing() || profileHost == null) {
             profileDialog = null;
             profileHost = null;
-            showProfiles();
             return;
         }
         fillProfileContent(profileHost);
