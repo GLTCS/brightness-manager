@@ -128,6 +128,17 @@ public class BrightnessHook implements IXposedHookLoadPackage {
     private static volatile long lastLearnWrite = 0L;
     private static volatile float learnPendTgt = -1f;
     private static volatile long learnPendSince = 0L;
+    private static volatile float learnLastAdj = 0f;
+    private static volatile boolean learnAdjInit = false;
+    private static volatile float learnPendAdj = Float.NaN;
+    private static volatile long learnPendAdjSince = 0L;
+    private static volatile boolean learnPendChanged = false;
+    private static volatile float learnPreview255 = -1f;
+    private static volatile float learnLastSb = -1f;
+    private static volatile float watchAdjLast = 0f;
+    private static volatile boolean watchAdjInit = false;
+    private static volatile int learnAppMiss = 0;
+    private static volatile long learnAppCheckTs = 0L;
 
     @Override
     public void handleLoadPackage(XC_LoadPackage.LoadPackageParam lpparam) throws Throwable {
@@ -231,6 +242,8 @@ public class BrightnessHook implements IXposedHookLoadPackage {
                                 // 否则系统每次自适应重算都会把规则值覆盖掉。
                                 float shaped = AR.shape(out * 255f);
                                 out = shaped / 255f;
+                                // 用户拖系统亮度滑块（screen_auto_brightness_adj）：叠加到输出上，滑块才有效
+                                out = applyAdj01(out, readAdj());
                                 param.setResult(out);
                                 writeHit(lux, v, out);
                             } catch (Throwable t) {
@@ -330,6 +343,9 @@ public class BrightnessHook implements IXposedHookLoadPackage {
         } catch (Throwable ignored) {}
     }
 
+    private static float clamp01(float v) { return v < 0f ? 0f : (v > 1f ? 1f : v); }
+    private static float clamp0255(float v) { return v < 0f ? 0f : (v > 255f ? 255f : v); }
+
     /** 保存曲线在当前 lux 处的亮度值（0~255） */
     private static float savedCurve255(float lux) {
         if (ABS) return evalCurve(lux);
@@ -360,8 +376,9 @@ public class BrightnessHook implements IXposedHookLoadPackage {
         return (float) (sd / sw);
     }
 
-    /** 学习模式输出（0~255）：保存曲线 + 学到的偏移，即时生效 */
+    /** 学习模式输出（0~255）：保存曲线 + 学到的偏移；拖动中先用 adj 预览，稳定后转为样本偏移 */
     private static float learnOut255(float lux) {
+        if (learnPreview255 >= 0f) return learnPreview255;
         float base = savedCurve255(lux);
         float d = learnDelta(lux);
         float v = Float.isNaN(d) ? base : base + d;
@@ -370,44 +387,97 @@ public class BrightnessHook implements IXposedHookLoadPackage {
         return v;
     }
 
-    /** 学习模式：观察系统 screen_brightness 是否被用户改动，稳定后记一条样本 */
-    private static volatile float learnLastSb = -1f;
-    private static volatile long learnLastSbTs = 0L;
+    /** App 进程是否存活（cmdline 匹配）。学习模式依赖 App 开关，App 被杀后应自动退出 */
+    private static boolean appProcessAlive() {
+        try {
+            java.io.File d = new java.io.File("/proc");
+            java.io.File[] ps = d.listFiles();
+            if (ps == null) return true;
+            for (int i = 0; i < ps.length; i++) {
+                String nm = ps[i].getName();
+                if (nm.length() == 0 || nm.charAt(0) < '0' || nm.charAt(0) > '9') continue;
+                String cl = readSmallText("/proc/" + nm + "/cmdline");
+                if (cl != null && cl.contains("com.operit.lspfix.brightness")) return true;
+            }
+        } catch (Throwable ignored) {}
+        return false;
+    }
 
+    private static volatile long learnAppAliveTs = 0L;
+
+    /** 学习模式：观察用户手动调整。
+     * 自动亮度模式下拖系统滑块改的是 screen_auto_brightness_adj（screen_brightness 只是结果），
+     * 所以以 adj 变化为手动信号：稳定 4 秒后记一条样本 (ts, lux, 保存曲线值, 用户最终亮度)。
+     */
     private static void learnTick() {
         try {
-            if (!LEARN_ON) { learnPendTgt = -1f; learnLastSb = -1f; return; }
-            float sb = currentBrightness();
-            if (sb < 0f) return;
-            long now = System.currentTimeMillis();
-            if (learnLastSb < 0f) { learnLastSb = sb; learnLastSbTs = now; return; }
-            if (Math.abs(sb - learnLastSb) > 2f) {
-                // 值刚变：记为候选，开始等待稳定
-                learnLastSb = sb;
-                learnLastSbTs = now;
-                learnPendTgt = sb;
-                learnPendSince = now;
+            if (!LEARN_ON) {
+                learnPendTgt = -1f; learnLastSb = -1f;
+                learnPendAdj = Float.NaN; learnAdjInit = false;
+                learnPreview255 = -1f; learnPendChanged = false;
                 return;
             }
-            if (learnPendTgt < 0f) return;
-            if (Math.abs(sb - learnPendTgt) > 3f) { learnPendTgt = sb; learnPendSince = now; return; }
-            if (now - learnPendSince < 4000L) return;       // 等稳定 4 秒（滑条拖动会连续变）
+            long nowAlive = System.currentTimeMillis();
+            if (nowAlive - learnAppAliveTs > 5000L) {
+                learnAppAliveTs = nowAlive;
+                if (!appProcessAlive()) {
+                    learnAppMiss++;
+                    if (learnAppMiss >= 3) {
+                        dbg("learn auto OFF: app process gone");
+                        LEARN_ON = false;
+                        learnAppMiss = 0;
+                        return;
+                    }
+                } else learnAppMiss = 0;
+            }
+            float adj = readAdj();
+            if (!learnAdjInit) { learnAdjInit = true; learnLastAdj = adj; learnPendAdj = adj; return; }
+            long now = System.currentTimeMillis();
+            if (Math.abs(adj - learnLastAdj) > 0.002f) {
+                learnLastAdj = adj;
+                learnPendAdj = adj;
+                learnPendAdjSince = now;
+                learnPendChanged = true;
+                // 即时预览：以当前模型值为底，把 adj 当增量叠加（拖动中就能看到变化）
+                Object abcP = pickActive();
+                float luxP = abcP != null ? readLux(abcP) : -1f;
+                if (luxP > 0f) {
+                    float m = savedCurve255(luxP);
+                    float dd = learnDelta(luxP);
+                    if (!Float.isNaN(dd)) m += dd;
+                    float pv = applyAdj01(clamp01(m / 255f), adj) * 255f;
+                    learnPreview255 = clamp0255(pv);
+                }
+                triggerRecompute();
+                return;
+            }
+            if (!learnPendChanged) return;
+            if (Math.abs(adj - learnPendAdj) > 0.002f) {
+                learnPendAdj = adj; learnPendAdjSince = now; return;
+            }
+            if (now - learnPendAdjSince < 4000L) return;
             if (now - lastLearnWrite < 8000L) return;
             Object abc = pickActive();
             float lux = abc != null ? readLux(abc) : -1f;
             if (lux < 0f) lux = lastLuxLogged;
-            if (lux <= 0f) { learnPendTgt = -1f; return; }
+            if (lux <= 0f) { learnPendAdj = Float.NaN; return; }
             float base = savedCurve255(lux);
-            // 用户调到的值与我们当前输出接近 → 不算手动调整（只是系统自己的波动）
-            float model = learnOut255(lux);
-            if (Math.abs(sb - model) < 10f) { learnPendTgt = -1f; return; }
+            // 用户最终亮度 = 我们模型值经 adj 叠加后的结果（反推 adj 前的目标）
+            float model = savedCurve255(lux);
+            float d = learnDelta(lux);
+            if (!Float.isNaN(d)) model += d;
+            if (model < 0f) model = 0f;
+            if (model > 255f) model = 255f;
+            float tgt = applyAdj01(model / 255f, adj) * 255f;
             lastLearnWrite = now;
-            float[] smp = new float[]{now, lux, base, sb};
+            learnPendAdj = Float.NaN;
+            learnPendChanged = false;
+            learnPreview255 = -1f;
+            float[] smp = new float[]{now, lux, base, tgt};
             LEARN_SAMPLES.add(smp);
             if (LEARN_SAMPLES.size() > 500) LEARN_SAMPLES.remove(0);
-            appendLearnSample(now, lux, base, sb);
-            dbg("learn sample lux=" + lux + " base=" + base + " tgt=" + sb + " model=" + model);
-            learnPendTgt = -1f;
+            appendLearnSample(now, lux, base, tgt);
+            dbg("learn sample lux=" + lux + " base=" + base + " tgt=" + tgt + " adj=" + adj);
             triggerRecompute();
         } catch (Throwable ignored) {}
     }
@@ -985,6 +1055,7 @@ public class BrightnessHook implements IXposedHookLoadPackage {
                             + " fixed=" + AR.fixed + " offset=" + AR.offset);
                     out = shaped / 255f;
                 }
+                out = applyAdj01(out, readAdj());
                 XposedHelpers.setFloatField(abc, "mScreenAutoBrightness", out);
                 dbg("force set mScreenAutoBrightness=" + out);
                 Object cb = XposedHelpers.getObjectField(abc, "mCallbacks");
@@ -1121,6 +1192,49 @@ public class BrightnessHook implements IXposedHookLoadPackage {
         }
     }
 
+    /** 读系统「自动亮度调整量」screen_auto_brightness_adj（-1..1，滑块写的值）；失败返回 0 */
+    private static float readAdj() {
+        try {
+            Object at = XposedHelpers.callStaticMethod(
+                    XposedHelpers.findClass("android.app.ActivityThread", null),
+                    "currentActivityThread");
+            Object ctx = XposedHelpers.callMethod(at, "getSystemContext");
+            Object cr = XposedHelpers.callMethod(ctx, "getContentResolver");
+            Object v = XposedHelpers.callStaticMethod(
+                    XposedHelpers.findClass("android.provider.Settings$System", null),
+                    "getFloatForUser", cr, "screen_auto_brightness_adj", 0f, -2);
+            if (v instanceof Float) {
+                float f = (Float) v;
+                if (f > 1f) f = 1f;
+                if (f < -1f) f = -1f;
+                return f;
+            }
+        } catch (Throwable ignored) {}
+        return 0f;
+    }
+
+    /** 把系统滑块调整量叠加到 0~1 输出上：adj>0 变亮、adj<0 变暗（线性、单调） */
+    private static float applyAdj01(float out, float adj) {
+        if (adj > 1f) adj = 1f;
+        if (adj < -1f) adj = -1f;
+        if (Math.abs(adj) < 0.002f) return out;
+        if (adj > 0f) return out + adj * (1f - out);
+        return out * (1f + adj);
+    }
+
+    /** applyAdj01 的反函数：已知调整后的输出，反推调整前的模型值 */
+    private static float invAdj01(float out, float adj) {
+        if (adj > 1f) adj = 1f;
+        if (adj < -1f) adj = -1f;
+        if (Math.abs(adj) < 0.002f) return out;
+        if (adj > 0f) {
+            float d = 1f - adj;
+            if (d < 1e-4f) return out;
+            return (out - adj) / d;
+        }
+        return out / (1f + adj);
+    }
+
     /** 当前亮度档位（0~255），拿不到返回 -1。
      *  首选：system_server 的 SystemContext ContentResolver 读 settings 表；
      *  兜底：ABC 的 mDisplayPowerRequest.screenBrightness。
@@ -1181,6 +1295,15 @@ public class BrightnessHook implements IXposedHookLoadPackage {
                             // 优先级：DisplayDeviceConfig 真机曲线 > 反射 mapper 默认配置 > 内置表
                             if (exportSystemCurve(abc) == null) loadSysCurve(abc);
                         }
+                        // 用户拖系统亮度滑块：adj 变了就主动重算，滑块立刻见效
+                        try {
+                            float adjNow = readAdj();
+                            if (!watchAdjInit) { watchAdjInit = true; watchAdjLast = adjNow; }
+                            else if (Math.abs(adjNow - watchAdjLast) > 0.002f) {
+                                watchAdjLast = adjNow;
+                                triggerRecompute();
+                            }
+                        } catch (Throwable ignored) {}
                         // 学习模式：观察用户手动调整并记样本（未开启时立即返回）
                         try { ensureLearnLoaded(); if (LEARN_ON) learnTick(); } catch (Throwable ignored) {}
                         // 自动规则按需：没有启用中的规则 → 不采集状态、不评估
