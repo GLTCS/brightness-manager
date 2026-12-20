@@ -23,9 +23,11 @@
 - [ ] 已知设计性抖动：「亮度区间条件」+「固定亮度动作」组合会自激振荡（条件以改后的亮度为输入）。后续可在引擎里加 2 秒保持或把条件输入锁定为规则生效前的值。
 - [x] 2026-12-20 9.12：多机适配完成。C1=配置文件 chown system:system（App 写入自动修属主）+ hook 切方案后回写 brightness.conf（切方案持久化，重启不丢，真机验证「切方案 slot=2 回写=true」）。C2=DeviceProfile 本机档案（传感器量程/原厂曲线/机型自采，拒绝采集退出；社区库只补 notes，本机读不到曲线时偏移功能报错关闭）；设置页档案卡（查看/复制/上报 Issue/AI 指导复制）。加固=hook 候选类名列表扩 4 个+未命中 dump 实存类名。真机验证：fixed 全链路（加工 138.8→150 下发生效）+ slot 切方案全链路 + 持久化。APK md5 acc9c81b v104。
 - [x] 2026-12-20 9.12d（v105，md5 1ef70201）：修 App 启动即崩——lambda 在 dx 1.16 下无脱糖（NoSuchMethodError LambdaMetafactory），9 处 lambda 全改匿名内部类，dex 验证 metafactory=0，App 正常启动、无新 crash。**打包铁律：编译后 dex 必须 grep metafactory 确认为 0**。
+- [x] 2026-12-20 9.12f（v107，md5 6975e740）：修「方案管理」启动自动弹出——refreshProfileDialog 在窗未开时会 showProfiles()（9.1 遗留副作用），prefetchSlots 回调一触发就拉窗。已改为窗未开时直接 return。另 9.12e：采集弹窗只问一次（profile_asked 标记）、拒绝不退出、设置页可手动补采。
 - [ ] 待办：9.12 发 GitHub Release + latest.json；多机型 JSON 收录扩充；备份更新（留最新两份）。
 - [x] 2026-12-20 9.12：多机适配完成。C1=配置文件 chown system:system（App 写入自动修属主）+ hook 切方案后回写 brightness.conf（切方案持久化，重启不丢，真机验证「切方案 slot=2 回写=true」）。C2=DeviceProfile 本机档案（传感器量程/原厂曲线/机型自采，拒绝采集退出；社区库只补 notes，本机读不到曲线时偏移功能报错关闭）；设置页档案卡（查看/复制/上报 Issue/AI 指导复制）。加固=hook 候选类名列表扩 4 个+未命中 dump 实存类名。真机验证：fixed 全链路（加工 138.8→150 下发生效）+ slot 切方案全链路 + 持久化。APK md5 acc9c81b v104。
 - [x] 2026-12-20 9.12d（v105，md5 1ef70201）：修 App 启动即崩——lambda 在 dx 1.16 下无脱糖（NoSuchMethodError LambdaMetafactory），9 处 lambda 全改匿名内部类，dex 验证 metafactory=0，App 正常启动、无新 crash。**打包铁律：编译后 dex 必须 grep metafactory 确认为 0**。
+- [x] 2026-12-20 9.12f（v107，md5 6975e740）：修「方案管理」启动自动弹出——refreshProfileDialog 在窗未开时会 showProfiles()（9.1 遗留副作用），prefetchSlots 回调一触发就拉窗。已改为窗未开时直接 return。另 9.12e：采集弹窗只问一次（profile_asked 标记）、拒绝不退出、设置页可手动补采。
 - [ ] 待办：9.12 发 GitHub Release + latest.json；多机型 JSON 收录扩充；备份更新（留最新两份）。
 
 ## 关键决定（续）
