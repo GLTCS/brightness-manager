@@ -21,8 +21,15 @@
 - [x] 2026-12-20：9.10 hook 重启后验证通过（stage=alive / syscurve=real）；时间段规则真机链路验证通过（auto changed rules=1，亮度生效 120）。
 - [x] 2026-12-20：9.11b 验证通过（versionCode 101，md5 25a08c9c）。B1 亮度条件命中→加工 120→下发生效；B2 回退路径不再 NaN。真机链路全通。
 - [ ] 已知设计性抖动：「亮度区间条件」+「固定亮度动作」组合会自激振荡（条件以改后的亮度为输入）。后续可在引擎里加 2 秒保持或把条件输入锁定为规则生效前的值。
-- [ ] 多机适配 C1（chown system 方案）与 C2（按机型自动选配置）未做。
-- [ ] 多机适配 C1（chown system 方案）与 C2（按机型自动选配置）未做。
+- [x] 2026-12-20 9.12：多机适配完成。C1=配置文件 chown system:system（App 写入自动修属主）+ hook 切方案后回写 brightness.conf（切方案持久化，重启不丢，真机验证「切方案 slot=2 回写=true」）。C2=DeviceProfile 本机档案（传感器量程/原厂曲线/机型自采，拒绝采集退出；社区库只补 notes，本机读不到曲线时偏移功能报错关闭）；设置页档案卡（查看/复制/上报 Issue/AI 指导复制）。加固=hook 候选类名列表扩 4 个+未命中 dump 实存类名。真机验证：fixed 全链路（加工 138.8→150 下发生效）+ slot 切方案全链路 + 持久化。APK md5 acc9c81b v104。
+- [ ] 待办：9.12 发 GitHub Release + latest.json；多机型 JSON 收录扩充；备份更新（留最新两份）。
+- [x] 2026-12-20 9.12：多机适配完成。C1=配置文件 chown system:system（App 写入自动修属主）+ hook 切方案后回写 brightness.conf（切方案持久化，重启不丢，真机验证「切方案 slot=2 回写=true」）。C2=DeviceProfile 本机档案（传感器量程/原厂曲线/机型自采，拒绝采集退出；社区库只补 notes，本机读不到曲线时偏移功能报错关闭）；设置页档案卡（查看/复制/上报 Issue/AI 指导复制）。加固=hook 候选类名列表扩 4 个+未命中 dump 实存类名。真机验证：fixed 全链路（加工 138.8→150 下发生效）+ slot 切方案全链路 + 持久化。APK md5 acc9c81b v104。
+- [ ] 待办：9.12 发 GitHub Release + latest.json；多机型 JSON 收录扩充；备份更新（留最新两份）。
+
+## 关键决定（续）
+
+- 2026-12-20：dbg() append 模式在部分 system_server 会话下静默丢行（原因未完全定位），改为「读全文+覆写+200KB 截断」，失败时 dbgFail 把异常写进心跳文件。**重要教训：调试 hook 时别只盯 dbg，先对照心跳 mtime 与 writeHit 是否更新再判定 hook 死活**；brightness>规则上限时规则静默不命中是正常行为（bright 条件），别误判成 hook 挂了。
+- 2026-12-20：切方案语义升级——slot 动作命中时 hook 直接把槽内容**回写 brightness.conf**（C1 属主修复后可行），规则退出后方案保持（持久化语义）。与旧语义（退出即还原）不同，NOTES 里明示。
 
 ## 关键决定（续）
 
