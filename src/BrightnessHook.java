@@ -750,6 +750,104 @@ public class BrightnessHook implements IXposedHookLoadPackage {
     /** 守护线程：每秒 stat 配置 mtime，变化就主动重算（不能依赖被 hook 方法被调用） */
     private static boolean WATCH_STARTED = false;
 
+    /**
+     * 自动化规则的状态采集：前台包名 / 充电 / 电池 / 方向。
+     * 每轮 watcher 触发一次；任何失败都吞掉，绝不影响亮度主流程。
+     */
+    private static void pollAutoState() {
+        try {
+            // 充电与电量：读 sysfs，避免在 system_server 里注册 receiver
+            try {
+                String vs = readSmallText("/sys/class/power_supply/battery/voltage_now");
+                String cs = readSmallText("/sys/class/power_supply/battery/current_now");
+                if (vs != null && cs != null) {
+                    // 正电流=放电、负电流=充电（各厂商符号不一，用电压+电流估算不可靠），
+                    // 改用 status 文件
+                }
+            } catch (Throwable ignored) {}
+            try {
+                String st = readSmallText("/sys/class/power_supply/battery/status");
+                if (st != null) {
+                    String s = st.trim();
+                    AutoRuntime.CHARGING = s.equals("Charging") || s.equals("Full")
+                            || s.equals("Fast charge") || s.equals("Trickle charging");
+                }
+            } catch (Throwable ignored) {}
+            try {
+                String cap = readSmallText("/sys/class/power_supply/battery/capacity");
+                if (cap != null) {
+                    AutoRuntime.BATTERY_PCT = Integer.parseInt(cap.trim());
+                }
+            } catch (Throwable ignored) {}
+            // 方向：读 system_server 进程的资源配置不现实，用 display rotation 近似
+            try {
+                Object dm = XposedHelpers.callStaticMethod(
+                        XposedHelpers.findClass("android.view.IWindowManager$Stub", null),
+                        "asInterface", XposedHelpers.callStaticMethod(
+                                XposedHelpers.findClass("android.os.ServiceManager", null),
+                                "getService", "window"));
+                int rot = (Integer) XposedHelpers.callMethod(dm, "getDefaultDisplayRotation");
+                AutoRuntime.setLandscape(rot == 1 || rot == 3);
+            } catch (Throwable ignored) {}
+            // 前台包名：读 activity 服务的栈顶（1 秒一次，成本可接受）
+            try {
+                Object am = XposedHelpers.callStaticMethod(
+                        XposedHelpers.findClass("android.os.ServiceManager", null),
+                        "getService", "activity");
+                Object atm = XposedHelpers.callStaticMethod(
+                        XposedHelpers.findClass("android.app.IActivityManager$Stub", null),
+                        "asInterface", am);
+                Object task = null;
+                try {
+                    task = XposedHelpers.callMethod(atm, "getFocusedRootTaskInfo");
+                } catch (Throwable t14) {
+                    // Android 12 以下没有 RootTaskInfo，退回旧 API
+                    try {
+                        java.util.List<?> tasks = (java.util.List<?>) XposedHelpers.callMethod(
+                                atm, "getAllTasks");
+                        if (tasks != null && !tasks.isEmpty()) task = tasks.get(0);
+                    } catch (Throwable ignored) {}
+                }
+                Object ti = XposedHelpers.callMethod(task, "getTopActivity");
+                if (ti != null) {
+                    String pkg = (String) XposedHelpers.callMethod(ti, "getPackageName");
+                    if (pkg != null && pkg.length() > 0) AutoRuntime.FG_PKG = pkg;
+                }
+            } catch (Throwable ignored) {}
+        } catch (Throwable ignored) {}
+    }
+
+    private static String readSmallText(String path) {
+        try {
+            java.io.FileInputStream in = new java.io.FileInputStream(path);
+            byte[] b = new byte[64];
+            int n = in.read(b);
+            in.close();
+            return n > 0 ? new String(b, 0, n, "UTF-8") : null;
+        } catch (Throwable t) {
+            return null;
+        }
+    }
+
+    /** 当前亮度档位（0~255），拿不到返回 -1。
+     *  system_server 里没有 ContentResolver，直接读 ABC 实例上的屏幕亮度字段的倒数换算。
+     *  更稳的来源：最后一次 hit 里的 in（0~1 浮点亮度）× 255。 */
+    private static float currentBrightness() {
+        try {
+            Object abc = pickActive();
+            if (abc == null) return -1f;
+            Object disp = XposedHelpers.getObjectField(abc, "mDisplayPowerRequest");
+            if (disp == null) return -1f;
+            Object scr = XposedHelpers.getObjectField(disp, "screenBrightness");
+            if (!(scr instanceof Float)) return -1f;
+            float f = (Float) scr;
+            if (f < 0f || f > 1.01f) return -1f;
+            return f * 255f;
+        } catch (Throwable t) {
+            return -1f;
+        }
+    }
+
     private static void startWatcher() {
         if (WATCH_STARTED) return;
         WATCH_STARTED = true;
@@ -772,10 +870,12 @@ public class BrightnessHook implements IXposedHookLoadPackage {
                             // 优先级：DisplayDeviceConfig 真机曲线 > 反射 mapper 默认配置 > 内置表
                             if (exportSystemCurve(abc) == null) loadSysCurve(abc);
                         }
+                        // 规则条件的状态采集（异常全吞，不影响主流程）
+                        pollAutoState();
                         // 驱动自动化规则。变化了就立刻重算，不用等配置变
                         boolean autoChanged = false;
                         try {
-                            AutoState st = AutoRuntime.snapshot(readLux(abc), -1f);
+                            AutoState st = AutoRuntime.snapshot(readLux(abc), currentBrightness());
                             autoChanged = AUTO.tick(st, AutoRuntime.I, RuleStore.CONF_RULES);
                             if (autoChanged) {
                                 AutoRuntime R = AutoRuntime.I;
@@ -811,6 +911,13 @@ public class BrightnessHook implements IXposedHookLoadPackage {
                                     dbg("切方案 slot=" + want + " ok=" + ok);
                                 } else {
                                     lastSlot = -1;
+                                    // 规则不再命中：把内存强制拉回磁盘配置。
+                                    // 只把 confMtime 置 MIN_VALUE 让下面 reload 走一遍即可，
+                                    // reloadConfig 会重读磁盘并覆盖内存。
+                                    if (confMtime != Long.MIN_VALUE) {
+                                        confMtime = Long.MIN_VALUE;
+                                        dbg("切方案还原：规则不再命中，重读磁盘配置");
+                                    }
                                 }
                             }
                         } catch (Throwable t) { dbg("slot load fail " + t); }
