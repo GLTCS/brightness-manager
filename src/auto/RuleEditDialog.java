@@ -380,10 +380,12 @@ public class RuleEditDialog extends Dialog {
                         java.util.Collections.sort(names, String.CASE_INSENSITIVE_ORDER);
                         android.app.AlertDialog.Builder ab = new android.app.AlertDialog.Builder(getContext());
                         ab.setTitle("选应用");
-                        ab.setItems(names.toArray(new String[0]), (d, w) -> {
-                            String lbl = names.get(w);
-                            for (int i = 0; i < names.size(); i++) {
-                                if (names.get(i).equals(lbl)) { e.setText(pkgs.get(i)); break; }
+                        ab.setItems(names.toArray(new String[0]), new android.content.DialogInterface.OnClickListener() {
+                            public void onClick(android.content.DialogInterface d, int w) {
+                                String lbl = names.get(w);
+                                for (int i = 0; i < names.size(); i++) {
+                                    if (names.get(i).equals(lbl)) { e.setText(pkgs.get(i)); break; }
+                                }
                             }
                         });
                         ab.setNegativeButton("取消", null);

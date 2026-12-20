@@ -924,26 +924,32 @@ public class CurveActivity extends Activity implements CurveView.Listener, Senso
                         + "· 系统原厂亮度曲线\n"
                         + "· 机型与系统版本\n\n"
                         + "拒绝将无法使用本应用。之后可在设置页查看全部内容、选择是否上报。")
-                .setPositiveButton("同意并采集", (d, w) -> {
-                    deviceProfile = com.operit.lspfix.brightness.device.DeviceProfileStore.collect(this);
-                    com.operit.lspfix.brightness.device.DeviceProfileStore.save(getFilesDir(), deviceProfile);
-                    mergeCommunityAsync(deviceProfile);
-                    applyProfileToEditor();
-                    toastTop("机型档案已生成本地保存");
+                .setPositiveButton("同意并采集", new android.content.DialogInterface.OnClickListener() {
+                    public void onClick(DialogInterface d, int w) {
+                        deviceProfile = com.operit.lspfix.brightness.device.DeviceProfileStore.collect(CurveActivity.this);
+                        com.operit.lspfix.brightness.device.DeviceProfileStore.save(getFilesDir(), deviceProfile);
+                        mergeCommunityAsync(deviceProfile);
+                        applyProfileToEditor();
+                        toastTop("机型档案已生成本地保存");
+                    }
                 })
-                .setNegativeButton("拒绝并退出", (d, w) -> finishAffinity())
+                .setNegativeButton("拒绝并退出", new android.content.DialogInterface.OnClickListener() {
+                    public void onClick(DialogInterface d, int w) { finishAffinity(); }
+                })
                 .setCancelable(false)
                 .show();
     }
 
     /** 后台拉社区库同机型 JSON 合并 notes（失败静默，不影响本地档案） */
     private void mergeCommunityAsync(com.operit.lspfix.brightness.device.DeviceProfile p) {
-        new Thread(() -> {
-            org.json.JSONObject community = com.operit.lspfix.brightness.device.DeviceProfileStore
-                    .fetchCommunity(DEVICES_URL + p.model + ".json");
-            if (community != null) {
-                p.mergeCommunity(community);
-                com.operit.lspfix.brightness.device.DeviceProfileStore.save(getFilesDir(), p);
+        new Thread(new Runnable() {
+            public void run() {
+                org.json.JSONObject community = com.operit.lspfix.brightness.device.DeviceProfileStore
+                        .fetchCommunity(DEVICES_URL + p.model + ".json");
+                if (community != null) {
+                    p.mergeCommunity(community);
+                    com.operit.lspfix.brightness.device.DeviceProfileStore.save(getFilesDir(), p);
+                }
             }
         }).start();
     }
@@ -971,19 +977,40 @@ public class CurveActivity extends Activity implements CurveView.Listener, Senso
         LinearLayout row = new LinearLayout(this);
         row.setOrientation(LinearLayout.HORIZONTAL);
         row.setPadding(0, dp(4), 0, 0);
-        Button bCopy = pill("复制档案", false, v -> {
-            android.content.ClipboardManager cm = (android.content.ClipboardManager)
-                    getSystemService(Context.CLIPBOARD_SERVICE);
-            cm.setPrimaryClip(android.content.ClipData.newPlainText("profile", deviceProfile.toJson()));
-            toastTop("已复制，可粘贴核对或上报");
+        Button bCopy = pill("复制档案", false, new View.OnClickListener() {
+            public void onClick(View v) {
+                android.content.ClipboardManager cm = (android.content.ClipboardManager)
+                        getSystemService(Context.CLIPBOARD_SERVICE);
+                cm.setPrimaryClip(android.content.ClipData.newPlainText("profile", deviceProfile.toJson()));
+                toastTop("已复制，可粘贴核对或上报");
+            }
         });
         row.addView(bCopy, new LinearLayout.LayoutParams(dp(92), dp(30)));
-        Button bReport = pill("上报", false, v -> {
-            new android.app.AlertDialog.Builder(this)
-                    .setTitle("上报机型档案")
-                    .setMessage("以下内容将提交到 GitHub Issue（公开、不含个人数据）：\n\n"
-                            + deviceProfile.toJson())
-                    .setPositiveButton("打开 Issue 页", (d, w) -> {
+        Button bReport = pill("上报", false, new View.OnClickListener() {
+            public void onClick(View v) { showReportDialog(); }
+        });
+        row.addView(bReport, new LinearLayout.LayoutParams(dp(64), dp(30)));
+        Button bAi = pill("AI 指导", false, new View.OnClickListener() {
+            public void onClick(View v) {
+                android.content.ClipboardManager cm = (android.content.ClipboardManager)
+                        getSystemService(Context.CLIPBOARD_SERVICE);
+                cm.setPrimaryClip(android.content.ClipData.newPlainText("guide", deviceProfile.aiGuide()));
+                toastTop("指导文档已复制，发给你的 AI 即可");
+            }
+        });
+        row.addView(bAi, new LinearLayout.LayoutParams(dp(80), dp(30)));
+        box.addView(row);
+        box.addView(kvSmall("档案只存本机；上报完全自愿，不上报不影响任何功能。"));
+    }
+
+    /** 上报确认弹窗（独立方法避免 lambda；内容可核对，自愿提交） */
+    private void showReportDialog() {
+        new android.app.AlertDialog.Builder(this)
+                .setTitle("上报机型档案")
+                .setMessage("以下内容将提交到 GitHub Issue（公开、不含个人数据）：\n\n"
+                        + deviceProfile.toJson())
+                .setPositiveButton("打开 Issue 页", new android.content.DialogInterface.OnClickListener() {
+                    public void onClick(DialogInterface d, int w) {
                         android.content.ClipboardManager cm = (android.content.ClipboardManager)
                                 getSystemService(Context.CLIPBOARD_SERVICE);
                         cm.setPrimaryClip(android.content.ClipData.newPlainText("profile", deviceProfile.toJson()));
@@ -992,21 +1019,13 @@ public class CurveActivity extends Activity implements CurveView.Listener, Senso
                                     android.net.Uri.parse("https://github.com/GLTCS/brightness-manager/issues/new?title="
                                             + java.net.URLEncoder.encode("[device] " + deviceProfile.model, "UTF-8"))));
                         } catch (Throwable ignored) {}
-                    })
-                    .setNeutralButton("仅复制", (d, w) -> toastTop("已复制，可发给维护者"))
-                    .setNegativeButton("取消", null)
-                    .show();
-        });
-        row.addView(bReport, new LinearLayout.LayoutParams(dp(64), dp(30)));
-        Button bAi = pill("AI 指导", false, v -> {
-            android.content.ClipboardManager cm = (android.content.ClipboardManager)
-                    getSystemService(Context.CLIPBOARD_SERVICE);
-            cm.setPrimaryClip(android.content.ClipData.newPlainText("guide", deviceProfile.aiGuide()));
-            toastTop("指导文档已复制，发给你的 AI 即可");
-        });
-        row.addView(bAi, new LinearLayout.LayoutParams(dp(80), dp(30)));
-        box.addView(row);
-        box.addView(kvSmall("档案只存本机；上报完全自愿，不上报不影响任何功能。"));
+                    }
+                })
+                .setNeutralButton("仅复制", new android.content.DialogInterface.OnClickListener() {
+                    public void onClick(DialogInterface d, int w) { toastTop("已复制，可发给维护者"); }
+                })
+                .setNegativeButton("取消", null)
+                .show();
     }
 
     private void ensureSystemSnapshot() {
@@ -1730,14 +1749,22 @@ public class CurveActivity extends Activity implements CurveView.Listener, Senso
     private void importRules() {
         if (autoRules == null) loadAutoRules();
         File dir = new File("/sdcard/Download");
-        File[] cands = dir.listFiles((d, n) -> n.startsWith("brightness_rules_") && n.endsWith(".conf"));
+        File[] cands = dir.listFiles(new java.io.FilenameFilter() {
+            public boolean accept(java.io.File d, String n) {
+                return n.startsWith("brightness_rules_") && n.endsWith(".conf");
+            }
+        });
         if (cands == null || cands.length == 0) { toastTop("Download 里没有导出文件"); return; }
-        java.util.Arrays.sort(cands, (a, b) -> Long.compare(b.lastModified(), a.lastModified()));
+        java.util.Arrays.sort(cands, new java.util.Comparator<File>() {
+            public int compare(File a, File b) { return Long.compare(b.lastModified(), a.lastModified()); }
+        });
         StringBuilder names = new StringBuilder();
         for (File f : cands) names.append(f.getName()).append('\n');
         new AlertDialog.Builder(this)
                 .setTitle("选导入文件")
-                .setItems(names.toString().split("\n"), (d, w) -> doImportRules(cands[w]))
+                .setItems(names.toString().split("\n"), new android.content.DialogInterface.OnClickListener() {
+                    public void onClick(DialogInterface d, int w) { doImportRules(cands[w]); }
+                })
                 .setNegativeButton("取消", null)
                 .show();
     }
@@ -3437,12 +3464,14 @@ public class CurveActivity extends Activity implements CurveView.Listener, Senso
             java.io.ByteArrayOutputStream bos = new java.io.ByteArrayOutputStream();
             java.io.InputStream in = p.getInputStream();
             final byte[] buf = new byte[4096];
-            Thread rd = new Thread(() -> {
-                try {
-                    int n;
-                    while ((n = in.read(buf)) > 0) bos.write(buf, 0, n);
-                } catch (Throwable ignored) {}
-                try { in.close(); } catch (Throwable ignored) {}
+            Thread rd = new Thread(new Runnable() {
+                public void run() {
+                    try {
+                        int n;
+                        while ((n = in.read(buf)) > 0) bos.write(buf, 0, n);
+                    } catch (Throwable ignored) {}
+                    try { in.close(); } catch (Throwable ignored) {}
+                }
             });
             rd.start();
             // 8 秒超时：su 授权框不响应时不再挂死调用方
