@@ -55,6 +55,17 @@ public class CurveView extends View {
         invalidate();
     }
 
+    /** 2026-12-20：当前生效配置的完整亮度曲线（暗黄实线）。
+     *  = hook 正在执行的 brightness.conf 解析结果（abs 曲线 或 原机+已保存增量），
+     *  由 App 在载入/保存配置后传入。横线只能表达单点，这条才是「当前曲线」。 */
+    private float[] curXs = null, curYs = null;
+    private float[] curMs = null;
+    public void setCurrentCurve(float[] xs, float[] ys) {
+        curXs = xs; curYs = ys;
+        curMs = (xs != null && ys != null && xs.length >= 2) ? pchipSlopesStatic(xs, ys) : null;
+        invalidate();
+    }
+
     /** 基准曲线在给定 lux 的值：偏移模式恒为已保存增量，曲线模式为已保存曲线插值 */
     private float baseValAt(float lux) {
         if (delta) return getBaseLevel();
@@ -1193,6 +1204,28 @@ public class CurveView extends View {
             pText.setTextSize(9.5f * dp);
         }
 
+        // 暗黄实线：当前生效配置的完整亮度曲线（brightness.conf 的解析结果）
+        // 与黄十字横线（单点预期）区分：这条是全 lux 范围的「当前曲线」
+        if (curXs != null && curYs != null && curXs.length >= 2 && !boardOnly) {
+            Paint pc = new Paint(Paint.ANTI_ALIAS_FLAG);
+            pc.setColor(0xFFC8A415);
+            pc.setStrokeWidth(1.6f * dp);
+            pc.setStyle(Paint.Style.STROKE);
+            Path cc = new Path();
+            int cst = Math.max(160, (int) plotW);
+            float clo = luxLo(), chi = effMax();
+            double cll = Math.log10(clo), clh = Math.log10(chi);
+            for (int i = 0; i <= cst; i++) {
+                double lg = cll + (double) i / cst * (clh - cll);
+                float lx = (float) Math.pow(10, lg);
+                float vv = evalSpline(curXs, curYs, curMs, lx);
+                if (Float.isNaN(vv)) continue;
+                float yy = Y(vv);
+                if (cc.isEmpty()) cc.moveTo(X(lx), yy); else cc.lineTo(X(lx), yy);
+            }
+            c.drawPath(cc, pc);
+        }
+
         // 当前环境光：黄色虚线十字（竖线=lux，横线=目标档位）
         if (curLux >= 0f) {
             Paint cross = new Paint(Paint.ANTI_ALIAS_FLAG);
@@ -1205,10 +1238,35 @@ public class CurveView extends View {
             float x = X(curLux);
             c.drawLine(x, padT, x, padT + plotH, cross);
 
-            // 黄横线绑定系统当前实际亮度（两种模式一致），不再画曲线目标值
-            float tv = sysBright >= 0f ? sysBright : (curTarget >= 0f ? curTarget : evalCurve(curLux));
+            // 2026-12-20（用户要求）：黄十字交点必须落在绿线（预期亮度=原机+增量）上。
+            // 黄横线 = 预期亮度（abs 模式=曲线值；delta 模式=原机+增量）。
+            // 系统当前实际亮度另画一条暗黄（土黄）横线，标签「当前亮度」。
+            float tv;
+            if (delta) {
+                float base = sysEval(curLux);
+                tv = clamp01to255(base + evalCurve(curLux));
+            } else {
+                tv = (curTarget >= 0f) ? curTarget : evalCurve(curLux);
+            }
             float y = Y(tv);
             c.drawLine(padL, y, padL + plotW, y, cross);
+
+            // 暗黄横线：系统当前实际亮度（sysBright），颜色 0xFFB8860B 暗金黄
+            if (sysBright >= 0f) {
+                Paint cur = new Paint(cross);
+                cur.setColor(0xFFC8A415);
+                Paint cl = new Paint(Paint.ANTI_ALIAS_FLAG);
+                cl.setColor(0xFFC8A415);
+                cl.setTextSize(pText.getTextSize());
+                cl.setTypeface(pText.getTypeface());
+                float yc = Y(sysBright);
+                c.drawLine(padL, yc, padL + plotW, yc, cur);
+                String cs = fmt(sysBright) + " 当前亮度";
+                float cx2 = padL + plotW - cl.measureText(cs) - 2 * dp;
+                float cy2 = yc - 5 * dp;
+                if (Math.abs(yc - y) < 14 * dp) cy2 = yc + 13 * dp;   // 与黄线标签重叠时下移
+                c.drawText(cs, cx2, cy2, cl);
+            }
 
             // 黄十字的标签用与十字同色，不再是灰白
             Paint yl = new Paint(Paint.ANTI_ALIAS_FLAG);

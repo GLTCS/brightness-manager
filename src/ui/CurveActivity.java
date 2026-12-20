@@ -3254,6 +3254,27 @@ public class CurveActivity extends Activity implements CurveView.Listener, Senso
         if (xs != null) { savedAbsX = xs.clone(); savedAbsY = ys.clone(); }
         if (dxs != null) { savedDlX = dxs.clone(); savedDlY = dys.clone(); }
 
+        // 暗黄「当前曲线」= 磁盘配置的最终亮度轨迹（delta=原机+增量；abs=点曲线）
+        {
+            float lm = luxMax > 0 ? luxMax : 4095.9f;
+            int N = 24;
+            float[] cx2 = new float[N], cy2 = new float[N];
+            for (int i = 0; i < N; i++) {
+                float lx = (float) Math.pow(10, Math.log10(1f) + (Math.log10(lm) - Math.log10(1f)) * i / (N - 1));
+                cx2[i] = lx;
+                if (savedIsDelta) {
+                    float dlt = (dxs != null && dys != null && dxs.length >= 2) ? interpPoints(dxs, dys, lx) : 0f;
+                    float vv = cv.sysBase(lx) + dlt;
+                    cy2[i] = Math.max(0f, Math.min(255f, vv));
+                } else if (xs != null && ys != null && xs.length >= 2) {
+                    cy2[i] = Math.max(0f, Math.min(255f, interpPoints(xs, ys, lx)));
+                } else {
+                    cy2[i] = 0f;
+                }
+            }
+            cv.setCurrentCurve(cx2, cy2);
+        }
+
         // 2) 草稿只贡献界面状态；没有草稿时沿用已保存配置里的模式
         boolean delta = savedIsDelta;
         int viewMode = 0;
