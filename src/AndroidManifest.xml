@@ -1,8 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="com.operit.lspfix.brightness"
-    android:versionCode="100"
-    android:versionName="9.10">
+    android:versionCode="101"
+    android:versionName="9.11">
     <uses-sdk android:minSdkVersion="29" android:targetSdkVersion="34" />
     <permission android:name="com.operit.lspfix.brightness.permission.READ_CURVE"
         android:protectionLevel="dangerous"

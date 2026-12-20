@@ -36,6 +36,10 @@ public class AutoRuntime implements AutoRegistry.ActCtx {
     /** 充电状态，由 hook 侧写 */
     public static volatile boolean CHARGING = false;
     public static volatile int BATTERY_PCT = 100;
+    /** 横屏标记，由 hook 侧写 */
+    private static volatile boolean LANDSCAPE = false;
+
+    public static void setLandscape(boolean v) { LANDSCAPE = v; }
 
     // ---------- ActCtx 实现 ----------
     public void applySlot(int s) { slot = s; }
@@ -100,7 +104,7 @@ public class AutoRuntime implements AutoRegistry.ActCtx {
         s.fgPkg = FG_PKG == null ? "" : FG_PKG;
         s.charging = CHARGING;
         s.batteryPct = BATTERY_PCT;
-        s.landscape = false;
+        s.landscape = LANDSCAPE;
         s.userManual = false;
         return s;
     }

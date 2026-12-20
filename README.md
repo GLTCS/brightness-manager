@@ -59,6 +59,17 @@
 | 设置 → 采样 | 后台采样 / 光照分布 / 清空数据 |
 | 「保存应用」 | 写入系统，立即生效 |
 
+### 自动化规则（9.10+）
+
+主界面第二排「自动」进入。规则 = 触发条件 + 执行动作：
+
+- **条件**：时间段、星期、前台应用、环境光范围、亮度范围、充电状态、横竖屏
+- **动作**：切换方案槽、固定亮度、叠加偏移、限定上下限、曲线/偏移模式切换、暂停模块干预
+- 多条规则按「优先级」数字大的先命中；命中集合变化即时生效
+- 支持「导出 / 导入」备份到 Download 目录
+
+英文说明见下方 English 节。
+
 ### 机型支持
 
 本仓库 `config/devices/` 下每个 JSON 是一个已收录机型，内含该系统原生曲线、传感器量程与调优建议。
@@ -118,6 +129,15 @@ Each JSON under `config/devices/` describes one supported device: stock curve, s
 ### Bilingual config
 
 Each device JSON carries `notes_zh` / `notes_en` and `name_zh` / `name_en`.
+
+### Automation rules (9.10+)
+
+Tap "Auto" on the main screen. A rule = trigger conditions + actions:
+
+- **Conditions**: time range, weekday, foreground app, lux range, brightness range, charging, orientation
+- **Actions**: switch profile slot, fix brightness, apply offset, clamp range, curve/delta mode, pause module
+- Higher "priority" number wins; effective immediately when the matched set changes
+- Export / import rules as `.conf` files in Download
 
 ---
 

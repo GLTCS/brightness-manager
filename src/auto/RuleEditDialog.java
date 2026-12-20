@@ -171,7 +171,7 @@ public class RuleEditDialog extends Dialog {
         }));
 
         // 优先级
-        body.addView(section("优先级", "数字大的优先，默认 0", null));
+        body.addView(section("优先级", "数字大的优先，默认 0", null, false));
         final EditText etPri = numEdit(String.valueOf(rule.priority));
         etPri.setOnFocusChangeListener(new View.OnFocusChangeListener() {
             public void onFocusChange(View v, boolean has) {
@@ -358,7 +358,43 @@ public class RuleEditDialog extends Dialog {
             final EditText e = textEdit(get(params, "pkg", ""));
             e.setHint("com.tencent.mm");
             box.addView(e);
-            box.addView(hint("不知道怎么填时，先切到那个应用再回来看规则页的面包屑。"));
+            // 选应用：列出非系统应用，点一下自动填包名
+            Button pick = btn("从应用列表选择…", false);
+            pick.setOnClickListener(new View.OnClickListener() {
+                public void onClick(View v) {
+                    try {
+                        java.util.List<android.content.pm.PackageInfo> all =
+                                getContext().getPackageManager()
+                                        .getInstalledPackages(0);
+                        java.util.List<String> names = new java.util.ArrayList<>();
+                        final java.util.List<String> pkgs = new java.util.ArrayList<>();
+                        for (android.content.pm.PackageInfo pi : all) {
+                            if (pi.applicationInfo == null) continue;
+                            if ((pi.applicationInfo.flags & android.content.pm.ApplicationInfo.FLAG_SYSTEM) != 0)
+                                continue; // 跳过系统应用，列表短很多
+                            String label = String.valueOf(pi.applicationInfo.loadLabel(
+                                    getContext().getPackageManager()));
+                            names.add(label);
+                            pkgs.add(pi.packageName);
+                        }
+                        java.util.Collections.sort(names, String.CASE_INSENSITIVE_ORDER);
+                        android.app.AlertDialog.Builder ab = new android.app.AlertDialog.Builder(getContext());
+                        ab.setTitle("选应用");
+                        ab.setItems(names.toArray(new String[0]), (d, w) -> {
+                            String lbl = names.get(w);
+                            for (int i = 0; i < names.size(); i++) {
+                                if (names.get(i).equals(lbl)) { e.setText(pkgs.get(i)); break; }
+                            }
+                        });
+                        ab.setNegativeButton("取消", null);
+                        ab.show();
+                    } catch (Throwable t) {
+                        android.widget.Toast.makeText(getContext(), "列表失败: " + t, android.widget.Toast.LENGTH_SHORT).show();
+                    }
+                }
+            });
+            box.addView(pick);
+            box.addView(hint("不知道怎么填时，点上面按钮选，或先切到那个应用再回来。"));
             confirm(box, "前台应用", new Runnable() {
                 public void run() { set(params, "pkg", e.getText().toString().trim()); }
             });
@@ -770,6 +806,11 @@ public class RuleEditDialog extends Dialog {
 
     /** 标题行 + 右侧可点的小按钮 */
     private View section(String title, String right, View.OnClickListener cl) {
+        return section(title, right, cl, true);
+    }
+
+    /** asButton=false 时 right 是说明文字（TextView），不再画成按钮被截断 */
+    private View section(String title, String right, View.OnClickListener cl, boolean asButton) {
         LinearLayout row = new LinearLayout(getContext());
         row.setOrientation(LinearLayout.HORIZONTAL);
         row.setGravity(Gravity.CENTER_VERTICAL);
@@ -783,13 +824,24 @@ public class RuleEditDialog extends Dialog {
         row.addView(t, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
 
         if (right != null) {
-            Button b = btn(right, false);
-            b.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
-            if (cl != null) b.setOnClickListener(cl);
-            LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.WRAP_CONTENT, dp(30));
-            rlp.leftMargin = dp(6);
-            row.addView(b, rlp);
+            if (asButton) {
+                Button b = btn(right, false);
+                b.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
+                if (cl != null) b.setOnClickListener(cl);
+                LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.WRAP_CONTENT, dp(30));
+                rlp.leftMargin = dp(6);
+                row.addView(b, rlp);
+            } else {
+                TextView r = new TextView(getContext());
+                r.setText(right);
+                r.setTextColor(0xFF8892A6);
+                r.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
+                LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(
+                        0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.6f);
+                rlp.leftMargin = dp(6);
+                row.addView(r, rlp);
+            }
         }
         return row;
     }

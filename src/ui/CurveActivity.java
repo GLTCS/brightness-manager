@@ -1452,6 +1452,14 @@ public class CurveActivity extends Activity implements CurveView.Listener, Senso
             public void onClick(View v) { editRule(null); }
         });
         head.addView(btnNew, new LinearLayout.LayoutParams(dp(88), dp(32)));
+        Button btnExp = pill("导出", false, new View.OnClickListener() {
+            public void onClick(View v) { exportRules(); }
+        });
+        head.addView(btnExp, new LinearLayout.LayoutParams(dp(64), dp(32)));
+        Button btnImp = pill("导入", false, new View.OnClickListener() {
+            public void onClick(View v) { importRules(); }
+        });
+        head.addView(btnImp, new LinearLayout.LayoutParams(dp(64), dp(32)));
         autoPanel.addView(head);
 
         if (autoRules == null) loadAutoRules();
@@ -1591,6 +1599,66 @@ public class CurveActivity extends Activity implements CurveView.Listener, Senso
     }
 
     /** 编辑/新建规则。传 null 为新建 */
+    /** 导出规则到 Download，文件名带日期 */
+    private void exportRules() {
+        if (autoRules == null) loadAutoRules();
+        if (autoRules.isEmpty()) { toastTop("没有规则可导出"); return; }
+        String text = RuleStore.dump(autoRules);
+        File dir = new File("/sdcard/Download");
+        File out = new File(dir, "brightness_rules_" +
+                new java.text.SimpleDateFormat("yyyyMMdd-HHmm", java.util.Locale.US)
+                        .format(new java.util.Date()) + ".conf");
+        try {
+            FileOutputStream o = new FileOutputStream(out, false);
+            o.write(text.getBytes("UTF-8"));
+            o.close();
+            toastTop("已导出 " + out.getName());
+        } catch (Throwable t) {
+            toastTop("导出失败: " + t);
+        }
+    }
+
+    /** 从 Download 导入规则（追加，按 id 去重） */
+    private void importRules() {
+        if (autoRules == null) loadAutoRules();
+        File dir = new File("/sdcard/Download");
+        File[] cands = dir.listFiles((d, n) -> n.startsWith("brightness_rules_") && n.endsWith(".conf"));
+        if (cands == null || cands.length == 0) { toastTop("Download 里没有导出文件"); return; }
+        java.util.Arrays.sort(cands, (a, b) -> Long.compare(b.lastModified(), a.lastModified()));
+        StringBuilder names = new StringBuilder();
+        for (File f : cands) names.append(f.getName()).append('\n');
+        new AlertDialog.Builder(this)
+                .setTitle("选导入文件")
+                .setItems(names.toString().split("\n"), (d, w) -> doImportRules(cands[w]))
+                .setNegativeButton("取消", null)
+                .show();
+    }
+
+    private void doImportRules(File f) {
+        try {
+            java.io.FileInputStream in = new java.io.FileInputStream(f);
+            java.io.ByteArrayOutputStream bos = new java.io.ByteArrayOutputStream();
+            byte[] b = new byte[4096];
+            int n;
+            while ((n = in.read(b)) > 0) bos.write(b, 0, n);
+            in.close();
+            java.util.List<Rule> inc = RuleStore.parse(bos.toString("UTF-8"));
+            int added = 0, skipped = 0;
+            for (Rule r : inc) {
+                boolean dup = false;
+                for (Rule ex : autoRules) if (ex.id.equals(r.id)) { dup = true; break; }
+                if (dup) { skipped++; continue; }
+                autoRules.add(r);
+                added++;
+            }
+            saveAutoRules();
+            rebuildAutoList();
+            toastTop("导入 " + added + " 条" + (skipped > 0 ? "，跳过重复 " + skipped + " 条" : ""));
+        } catch (Throwable t) {
+            toastTop("导入失败: " + t);
+        }
+    }
+
     private void editRule(final Rule src) {
         if (autoRules == null) loadAutoRules();
         final boolean isNew = (src == null);
@@ -2459,8 +2527,9 @@ public class CurveActivity extends Activity implements CurveView.Listener, Senso
         box.addView(section("数据文件"));
         box.addView(kvSmall(getFilesDir().getAbsolutePath()));
         box.addView(kvSmall("samples.csv · 采样记录"));
-        box.addView(kvSmall("brightcurve.conf · 已保存曲线"));
-        box.addView(kvSmall("brightcurve_draft.conf · 草稿"));
+        box.addView(kvSmall("brightcurve.conf · 已保存曲线（App 私有目录）"));
+        box.addView(kvSmall("brightcurve_draft.conf · 草稿（App 私有目录）"));
+        box.addView(kvSmall("brightness.conf · 全局生效配置（/data/system，hook 读这份）"));
         box.addView(kvSmall("system_snapshot.conf · 系统曲线快照（首启自动写入，hook 拿到真机曲线后自动升级）"));
 
         box = boxCommon;
@@ -3256,11 +3325,27 @@ public class CurveActivity extends Activity implements CurveView.Listener, Senso
             Process p = Runtime.getRuntime().exec(new String[]{"su", "-c", cmd});
             java.io.ByteArrayOutputStream bos = new java.io.ByteArrayOutputStream();
             java.io.InputStream in = p.getInputStream();
-            byte[] buf = new byte[4096];
-            int n;
-            while ((n = in.read(buf)) > 0) bos.write(buf, 0, n);
-            in.close();
-            int code = p.waitFor();
+            final byte[] buf = new byte[4096];
+            Thread rd = new Thread(() -> {
+                try {
+                    int n;
+                    while ((n = in.read(buf)) > 0) bos.write(buf, 0, n);
+                } catch (Throwable ignored) {}
+                try { in.close(); } catch (Throwable ignored) {}
+            });
+            rd.start();
+            // 8 秒超时：su 授权框不响应时不再挂死调用方
+            long t0 = System.currentTimeMillis();
+            Integer code = null;
+            while (System.currentTimeMillis() - t0 < 8000L) {
+                try { code = p.exitValue(); break; } catch (Throwable running) {}
+                try { Thread.sleep(20L); } catch (Throwable ignored) {}
+            }
+            if (code == null) {
+                try { p.destroy(); } catch (Throwable ignored) {}
+                return null;
+            }
+            rd.join(300L);
             if (code != 0 && bos.size() == 0) return null;
             return new String(bos.toByteArray(), "UTF-8");
         } catch (Throwable t) {
