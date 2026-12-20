@@ -1204,13 +1204,15 @@ public class CurveView extends View {
             pText.setTextSize(9.5f * dp);
         }
 
-        // 暗黄实线：当前生效配置的完整亮度曲线（brightness.conf 的解析结果）
-        // 与黄十字横线（单点预期）区分：这条是全 lux 范围的「当前曲线」
+        // 暗黄虚线：当前生效配置的完整亮度曲线（brightness.conf 的解析结果）。
+        // 2026-12-20 用户要求：颜色更淡、虚线；「当前亮度」标签挂这条曲线（随 curLux 点）。
         if (curXs != null && curYs != null && curXs.length >= 2 && !boardOnly) {
             Paint pc = new Paint(Paint.ANTI_ALIAS_FLAG);
-            pc.setColor(0xFFC8A415);
+            pc.setColor(0x99D4B84A);            // 更淡：半透明暗金
             pc.setStrokeWidth(1.6f * dp);
             pc.setStyle(Paint.Style.STROKE);
+            pc.setPathEffect(new android.graphics.DashPathEffect(
+                    new float[]{6 * dp, 5 * dp}, 0));
             Path cc = new Path();
             int cst = Math.max(160, (int) plotW);
             float clo = luxLo(), chi = effMax();
@@ -1224,6 +1226,41 @@ public class CurveView extends View {
                 if (cc.isEmpty()) cc.moveTo(X(lx), yy); else cc.lineTo(X(lx), yy);
             }
             c.drawPath(cc, pc);
+
+            // 「当前亮度」标签：纯文字（无数值），像「原机亮度」一样带引线钉在这条曲线上。
+            // 锚点 lux 固定在图横向 0.72 处，纵向取曲线上该 lux 的值：
+            // 曲线不变→标签不动；配置变了曲线整体变→锚点跟着曲线重算，标签跟着线走。
+            {
+                float cLux = (float) Math.pow(10, cll + (clh - cll) * 0.72);
+                if (cLux < clo) cLux = clo;
+                if (cLux > chi) cLux = chi;
+                float cvv = evalSpline(curXs, curYs, curMs, cLux);
+                if (!Float.isNaN(cvv)) {
+                    float cX = X(cLux);
+                    float cY = Y(cvv);
+                    float cCx = cX + (cX < padL + plotW * 0.5f ? 58 * dp : -58 * dp);
+                    if (cCx < padL + 46 * dp) cCx = padL + 46 * dp;
+                    if (cCx > padL + plotW - 46 * dp) cCx = padL + plotW - 46 * dp;
+                    // 避让「预期亮度」标签：锚点取选中编辑点（同其逻辑），无选中则 0.55 处
+                    float eLx = (sel >= 0 && sel < xs.length) ? xs[sel]
+                            : (float) Math.pow(10, cll + (clh - cll) * 0.55);
+                    if (eLx < clo) eLx = clo;
+                    if (eLx > chi) eLx = chi;
+                    float eY0 = Y(clamp01to255(sysEval(eLx) + evalCurve(eLx)));
+                    float cYl = cY;
+                    if (Math.abs(cY - eY0) < 16 * dp) {
+                        cYl = cY + (cY <= eY0 ? 18 * dp : -18 * dp);
+                        if (cYl > padT + plotH - 6 * dp) cYl = cY - 18 * dp;
+                        if (cYl < padT + 14 * dp) cYl = cY + 18 * dp;
+                    }
+                    drawTagsWithLeader(c, new String[]{"当前亮度"},
+                            new float[]{cYl},
+                            new int[]{0xFFD4B84A},
+                            new float[]{cCx},
+                            new boolean[]{true},
+                            new float[][]{{cX, cY}});
+                }
+            }
         }
 
         // 当前环境光：黄色虚线十字（竖线=lux，横线=目标档位）
@@ -1240,7 +1277,6 @@ public class CurveView extends View {
 
             // 2026-12-20（用户要求）：黄十字交点必须落在绿线（预期亮度=原机+增量）上。
             // 黄横线 = 预期亮度（abs 模式=曲线值；delta 模式=原机+增量）。
-            // 系统当前实际亮度另画一条暗黄（土黄）横线，标签「当前亮度」。
             float tv;
             if (delta) {
                 float base = sysEval(curLux);
@@ -1250,23 +1286,6 @@ public class CurveView extends View {
             }
             float y = Y(tv);
             c.drawLine(padL, y, padL + plotW, y, cross);
-
-            // 暗黄横线：系统当前实际亮度（sysBright），颜色 0xFFB8860B 暗金黄
-            if (sysBright >= 0f) {
-                Paint cur = new Paint(cross);
-                cur.setColor(0xFFC8A415);
-                Paint cl = new Paint(Paint.ANTI_ALIAS_FLAG);
-                cl.setColor(0xFFC8A415);
-                cl.setTextSize(pText.getTextSize());
-                cl.setTypeface(pText.getTypeface());
-                float yc = Y(sysBright);
-                c.drawLine(padL, yc, padL + plotW, yc, cur);
-                String cs = fmt(sysBright) + " 当前亮度";
-                float cx2 = padL + plotW - cl.measureText(cs) - 2 * dp;
-                float cy2 = yc - 5 * dp;
-                if (Math.abs(yc - y) < 14 * dp) cy2 = yc + 13 * dp;   // 与黄线标签重叠时下移
-                c.drawText(cs, cx2, cy2, cl);
-            }
 
             // 黄十字的标签用与十字同色，不再是灰白
             Paint yl = new Paint(Paint.ANTI_ALIAS_FLAG);
@@ -1281,7 +1300,7 @@ public class CurveView extends View {
             c.drawText(ls, tx, padT + 11 * dp, yl);
 
             // 横线右端：目标档位
-            String vs = fmt(tv) + (sysBright >= 0f ? " 当前亮度" : (delta ? " 增量" : " 档"));
+            String vs = fmt(tv) + (delta ? " 预期亮度" : " 档");
             float vw = yl.measureText(vs);
             float vx = padL + plotW - vw - 2 * dp;
             float vy = y - 5 * dp;
