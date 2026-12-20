@@ -217,9 +217,8 @@ public class CurveActivity extends Activity implements CurveView.Listener, Senso
 
         // 第一排
         LinearLayout row1 = newRow();
-        btnMode = pill("曲线模式", true, new View.OnClickListener() {
-            public void onClick(View v) { toggleMode(); }
-        });
+        btnMode = pill("曲线模式", true, null);
+        bindModeButton(btnMode);
         btnSave = pill("保存应用", false, new View.OnClickListener() {
             public void onClick(View v) { confirmSave(); }
         });
@@ -252,10 +251,6 @@ public class CurveActivity extends Activity implements CurveView.Listener, Senso
         addPill(row2, pill("方案", false, new View.OnClickListener() {
             public void onClick(View v) { showProfiles(); }
         }), 1f);
-        btnAuto = pill("自动", false, new View.OnClickListener() {
-            public void onClick(View v) { toggleAuto(); }
-        });
-        addPill(row2, btnAuto, 1f);
         root.addView(row2);
 
         // 信息条
@@ -614,6 +609,7 @@ public class CurveActivity extends Activity implements CurveView.Listener, Senso
             refreshSavedState();
             updateInfo();
             refreshUndoBtns();
+            preview();   // 改点即写 preview，hook 才会实时跟随
         } catch (Throwable ignored) {}
     }
 
@@ -764,6 +760,7 @@ public class CurveActivity extends Activity implements CurveView.Listener, Senso
         clearDraft();
         refreshSavedState();
         updateInfo();
+        preview();
         toastTop("已恢复到本次打开时的曲线");
     }
 
@@ -820,6 +817,7 @@ public class CurveActivity extends Activity implements CurveView.Listener, Senso
             refreshSavedState();
             updateInfo();
             applySmartRange();
+            preview();
         } catch (Throwable t) { toastTop("恢复失败"); }
     }
 
@@ -1429,7 +1427,10 @@ public class CurveActivity extends Activity implements CurveView.Listener, Senso
                             boolean toDelta = "delta".equalsIgnoreCase(
                                     modeOf(conf));
                             cv.setDelta(toDelta);
-                            btnMode.setText(toDelta ? "偏移模式" : "曲线模式");
+                            if (mainMode == MODE_CURVE || mainMode == MODE_DELTA) {
+                                mainMode = toDelta ? MODE_DELTA : MODE_CURVE;
+                            }
+                            refreshModeText();
                             float[][] ap = parsePts(absPts);
                             float[][] dp = parsePts(dlPts);
                             if (ap != null) { absX = ap[0]; absY = ap[1]; }
@@ -1470,10 +1471,9 @@ public class CurveActivity extends Activity implements CurveView.Listener, Senso
     }
 
     // ---------- 自动模式 ----------
-    /** 自动模式按钮 */
-    private Button btnAuto = null;
-    /** 是否处于自动模式（图表区当底板用） */
-    private boolean autoMode = false;
+    /** 主模式：0=曲线 1=偏移 2=自动 3=学习 */
+    private static final int MODE_CURVE = 0, MODE_DELTA = 1, MODE_AUTO = 2, MODE_LEARN = 3;
+    private int mainMode = MODE_CURVE;
     /** 自动模式的卡片容器，叠在图表卡片上层 */
     private LinearLayout autoPanel = null;
     /** 当前图表卡片，进自动模式时用来叠面板 */
@@ -1488,36 +1488,88 @@ public class CurveActivity extends Activity implements CurveView.Listener, Senso
     /** 自动页卡片容器，重绘时只换它的子 View */
     private LinearLayout autoListHost = null;
 
-    /** 「自动」按钮：在主界面与自动页之间切换 */
-    private void toggleAuto() {
-        if (cv == null) return;
-        autoMode = !autoMode;
+    private String modeName(int m) {
+        if (m == MODE_DELTA) return "偏移模式";
+        if (m == MODE_AUTO) return "自动模式";
+        if (m == MODE_LEARN) return "学习模式";
+        return "曲线模式";
+    }
 
-        if (autoMode) {
-            // 1. 图表区变成只留底板的空壳
+    private void refreshModeText() { if (btnMode != null) btnMode.setText(modeName(mainMode)); }
+
+    /** 单击协议：循环四模式；长按 1 秒弹四选一菜单 */
+    private void bindModeButton(final Button b) {
+        final Runnable longPress = new Runnable() {
+            public void run() { modeMenuShown = true; showModeMenu(); }
+        };
+        b.setOnTouchListener(new View.OnTouchListener() {
+            public boolean onTouch(View v, android.view.MotionEvent e) {
+                int a = e.getActionMasked();
+                if (a == android.view.MotionEvent.ACTION_DOWN) {
+                    modeMenuShown = false;
+                    ui.postDelayed(longPress, 1000L);
+                    return true;
+                } else if (a == android.view.MotionEvent.ACTION_UP
+                        || a == android.view.MotionEvent.ACTION_CANCEL) {
+                    ui.removeCallbacks(longPress);
+                    if (!modeMenuShown && a == android.view.MotionEvent.ACTION_UP) {
+                        v.performClick();
+                    }
+                    return true;
+                }
+                return false;
+            }
+        });
+        b.setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) { setMainMode((mainMode + 1) % 4); }
+        });
+    }
+    private boolean modeMenuShown = false;
+
+    private void showModeMenu() {
+        final String[] names = new String[]{"曲线模式", "偏移模式", "自动模式", "学习模式"};
+        new AlertDialog.Builder(this)
+                .setTitle("选择模式")
+                .setItems(names, new DialogInterface.OnClickListener() {
+                    public void onClick(DialogInterface d, int w) { setMainMode(w); }
+                })
+                .show();
+    }
+
+    /** 切换主模式（曲线/偏移/自动/学习） */
+    private void setMainMode(int m) {
+        if (cv == null) return;
+        int old = mainMode;
+        mainMode = m;
+        if (old == MODE_AUTO && m != MODE_AUTO && autoPanel != null) {
+            autoPanel.setVisibility(View.GONE);
+        }
+
+        if (m == MODE_AUTO) {
             cv.setBoardOnly(true);
-            // 2. 隐藏与曲线编辑有关的一切控件
+            if (chartCard != null) chartCard.setVisibility(View.VISIBLE);
             if (toolsBar != null) toolsBar.setVisibility(View.GONE);
             if (zoomBarV != null) zoomBarV.setVisibility(View.GONE);
             if (tvLegend != null) tvLegend.setVisibility(View.GONE);
             if (tvFormula != null) tvFormula.setVisibility(View.GONE);
-            // 3. 按钮高亮
-            btnAuto.setTextColor(0xFF0C0E12);
-            btnAuto.setBackground(roundBg(C_ACCENT, 20));
-            // 4. 首次进入读规则，再叠面板
             ensureAutoPanel();
             rebuildAutoList();
             if (autoRules == null) loadAutoRules();
+        } else if (m == MODE_LEARN) {
+            cv.setBoardOnly(false);
+            if (chartCard != null) chartCard.setVisibility(View.GONE);
+            if (tvLegend != null) tvLegend.setVisibility(View.GONE);
         } else {
+            if (chartCard != null) chartCard.setVisibility(View.VISIBLE);
             cv.setBoardOnly(false);
             if (toolsBar != null) toolsBar.setVisibility(View.VISIBLE);
             if (zoomBarV != null) zoomBarV.setVisibility(View.VISIBLE);
             if (tvLegend != null) tvLegend.setVisibility(View.VISIBLE);
             if (tvFormula != null) tvFormula.setVisibility(View.VISIBLE);
-            btnAuto.setTextColor(C_TEXT);
-            btnAuto.setBackground(roundBg(0xFF20242D, 20));
-            if (autoPanel != null) autoPanel.setVisibility(View.GONE);
+            boolean wantDelta = (m == MODE_DELTA);
+            if (cv.isDelta() != wantDelta) applyEditMode(wantDelta);
         }
+        refreshModeText();
     }
 
     /**
@@ -2031,12 +2083,10 @@ public class CurveActivity extends Activity implements CurveView.Listener, Senso
     }
 
     // ---------- 模式 ----------
-    private void toggleMode() {
+    private void applyEditMode(boolean toDelta) {
         if (cv.isDelta()) { dlX = cv.copyX(); dlY = cv.copyY(); }
         else { absX = cv.copyX(); absY = cv.copyY(); }
-        boolean toDelta = !cv.isDelta();
         cv.setDelta(toDelta);
-        btnMode.setText(toDelta ? "偏移模式" : "曲线模式");
         if (toDelta) cv.setPoints(dlX.clone(), dlY.clone());
         else { if (!absHasDraft()) syncAbsToSaved(); cv.setPoints(absX.clone(), absY.clone()); }
         refreshUndoBtns();
@@ -3314,7 +3364,10 @@ public class CurveActivity extends Activity implements CurveView.Listener, Senso
         else cv.setPoints(absX.clone(), absY.clone());
         if (luxMax > 1f) cv.setLuxMax(luxMax);
         if (viewMax > 0f) cv.setViewMax(viewMax);
-        btnMode.setText(delta ? "偏移模式" : "曲线模式");
+        if (mainMode == MODE_CURVE || mainMode == MODE_DELTA) {
+            mainMode = delta ? MODE_DELTA : MODE_CURVE;
+        }
+        refreshModeText();
         refreshSavedState();
         updateInfo();
     }

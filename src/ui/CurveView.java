@@ -187,6 +187,7 @@ public class CurveView extends View {
         if (boardOnly == v) return;
         boardOnly = v;
         if (v) { locked = true; sel = -1; }
+        else { locked = false; }   // 退出底板/自动页必须解锁，否则整张图点不动
         invalidate();
     }
     public boolean isBoardOnly() { return boardOnly; }
@@ -1206,7 +1207,8 @@ public class CurveView extends View {
 
         // 暗黄虚线：当前生效配置的完整亮度曲线（brightness.conf 的解析结果）。
         // 2026-12-20 用户要求：颜色更淡、虚线；「当前亮度」标签挂这条曲线（随 curLux 点）。
-        if (curXs != null && curYs != null && curXs.length >= 2 && !boardOnly) {
+        // 曲线模式（delta=false）不画：蓝线本身就是当前曲线，避免重复
+        if (delta && curXs != null && curYs != null && curXs.length >= 2 && !boardOnly) {
             Paint pc = new Paint(Paint.ANTI_ALIAS_FLAG);
             pc.setColor(0x99D4B84A);            // 更淡：半透明暗金
             pc.setStrokeWidth(1.6f * dp);
