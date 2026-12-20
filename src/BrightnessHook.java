@@ -709,7 +709,10 @@ public class BrightnessHook implements IXposedHookLoadPackage {
         // 关键：强制写 mScreenAutoBrightness 并下发。
         // updateAutoBrightness 在 mAmbientLuxValid=false 时会直接 return，
         // 也会被暗变/亮变阈值拦住，所以必须自己写字段。
-        if (valid && lux >= 0f) {
+        // valid=false 但 lux 可读时也要接管：暗环境（<5 lux）系统会置 mAmbientLuxValid=false
+        // 且 mScreenAutoBrightness=NaN，留着它屏幕会全黑（实测 brightness=-1.0）。
+        // 只要 lux>=0 就用曲线兜底写出有效值。
+        if (lux >= 0f) {
             try {
                 float out;
                 // 规则可以强行指定模式，优先于配置文件
@@ -830,21 +833,40 @@ public class BrightnessHook implements IXposedHookLoadPackage {
     }
 
     /** 当前亮度档位（0~255），拿不到返回 -1。
-     *  system_server 里没有 ContentResolver，直接读 ABC 实例上的屏幕亮度字段的倒数换算。
-     *  更稳的来源：最后一次 hit 里的 in（0~1 浮点亮度）× 255。 */
+     *  首选：system_server 的 SystemContext ContentResolver 读 settings 表；
+     *  兜底：ABC 的 mDisplayPowerRequest.screenBrightness。
+     *  之前只走 DisplayPowerRequest 字段，部分 ROM 上字段不存在导致恒 -1，亮度条件永不命中。 */
     private static float currentBrightness() {
+        // 兜底 1：settings 表
         try {
-            Object abc = pickActive();
-            if (abc == null) return -1f;
-            Object disp = XposedHelpers.getObjectField(abc, "mDisplayPowerRequest");
-            if (disp == null) return -1f;
-            Object scr = XposedHelpers.getObjectField(disp, "screenBrightness");
-            if (!(scr instanceof Float)) return -1f;
-            float f = (Float) scr;
-            if (f < 0f || f > 1.01f) return -1f;
-            return f * 255f;
-        } catch (Throwable t) {
-            return -1f;
+            Object at = XposedHelpers.callStaticMethod(
+                    XposedHelpers.findClass("android.app.ActivityThread", null),
+                    "currentActivityThread");
+            Object ctx = XposedHelpers.callMethod(at, "getSystemContext");
+            Object cr = XposedHelpers.callMethod(ctx, "getContentResolver");
+            int v = (Integer) XposedHelpers.callStaticMethod(
+                    XposedHelpers.findClass("android.provider.Settings$System", null),
+                    "getIntForUser", cr,
+                    XposedHelpers.getStaticObjectField(
+                            XposedHelpers.findClass("android.provider.Settings$System", null),
+                            "SCREEN_BRIGHTNESS"),
+                    0, -2);
+            return v;
+        } catch (Throwable t1) {
+            // 兜底 2：DisplayPowerRequest
+            try {
+                Object abc = pickActive();
+                if (abc == null) return -1f;
+                Object disp = XposedHelpers.getObjectField(abc, "mDisplayPowerRequest");
+                if (disp == null) return -1f;
+                Object scr = XposedHelpers.getObjectField(disp, "screenBrightness");
+                if (!(scr instanceof Float)) return -1f;
+                float f = (Float) scr;
+                if (f < 0f || f > 1.01f) return -1f;
+                return f * 255f;
+            } catch (Throwable t2) {
+                return -1f;
+            }
         }
     }
 
