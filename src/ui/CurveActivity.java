@@ -1472,7 +1472,11 @@ public class CurveActivity extends Activity implements CurveView.Listener, Senso
 
     // ---------- 自动模式 ----------
     /** 主模式：0=曲线 1=偏移 2=自动 3=学习 */
-    private static final int MODE_CURVE = 0, MODE_DELTA = 1, MODE_AUTO = 2, MODE_LEARN = 3;
+    private static final int MODE_CURVE = 0, MODE_DELTA = 1, MODE_AUTO = 2, MODE_LEARN = 3;    private static final String LEARN_CONF = "/data/system/brightness_learn.conf";
+    private static final String LEARN_CSV = "/data/system/brightness_learn.csv";
+    /** 学习模式：是否已把「开启」写进 hook 配置（进入学习模式时写 enabled=1，退出写 0） */
+    private long learnReloadTs = 0L;
+
     private int mainMode = MODE_CURVE;
     /** 自动模式的卡片容器，叠在图表卡片上层 */
     private LinearLayout autoPanel = null;
@@ -1497,22 +1501,50 @@ public class CurveActivity extends Activity implements CurveView.Listener, Senso
 
     private void refreshModeText() { if (btnMode != null) btnMode.setText(modeName(mainMode)); }
 
-    /** 单击协议：循环四模式；长按 1 秒弹四选一菜单 */
+    /** 单击协议：循环四模式；长按 1 秒弹四选一菜单（带进度反馈：变色+震动+按钮文字倒数） */
+    private final Runnable modeTick = new Runnable() {
+        public void run() {
+            if (!modeHolding) return;
+            long el = System.currentTimeMillis() - modeHoldStart;
+            float p = Math.min(1f, el / 1000f);
+            if (btnMode != null) {
+                btnMode.setText(p < 1f ? ("选择模式 " + Math.round((1f - p) * 10) + "/10") : "选择模式");
+                btnMode.setTextColor(0xFFFFC65C);
+            }
+            if (p >= 1f) {
+                endModeHold();
+                modeMenuShown = true;
+                showModeMenu();
+                return;
+            }
+            ui.postDelayed(this, 60L);
+        }
+    };
+    private boolean modeHolding = false;
+    private long modeHoldStart = 0L;
+
+    private void endModeHold() {
+        modeHolding = false;
+        ui.removeCallbacks(modeTick);
+        if (btnMode != null) refreshModeText();
+    }
+
     private void bindModeButton(final Button b) {
-        final Runnable longPress = new Runnable() {
-            public void run() { modeMenuShown = true; showModeMenu(); }
-        };
         b.setOnTouchListener(new View.OnTouchListener() {
             public boolean onTouch(View v, android.view.MotionEvent e) {
                 int a = e.getActionMasked();
                 if (a == android.view.MotionEvent.ACTION_DOWN) {
                     modeMenuShown = false;
-                    ui.postDelayed(longPress, 1000L);
+                    modeHolding = true;
+                    modeHoldStart = System.currentTimeMillis();
+                    vibrate(12);
+                    ui.postDelayed(modeTick, 60L);
                     return true;
                 } else if (a == android.view.MotionEvent.ACTION_UP
                         || a == android.view.MotionEvent.ACTION_CANCEL) {
-                    ui.removeCallbacks(longPress);
-                    if (!modeMenuShown && a == android.view.MotionEvent.ACTION_UP) {
+                    boolean wasHolding = modeHolding;
+                    endModeHold();
+                    if (wasHolding && a == android.view.MotionEvent.ACTION_UP && !modeMenuShown) {
                         v.performClick();
                     }
                     return true;
@@ -1536,6 +1568,101 @@ public class CurveActivity extends Activity implements CurveView.Listener, Senso
                 .show();
     }
 
+    /** 学习模式开关写进 hook 配置（/data/system/brightness_learn.conf） */
+    private void setLearnHook(final boolean on) {
+        new Thread(new Runnable() {
+            public void run() {
+                writeRoot(LEARN_CONF, on ? "enabled=1\n" : "enabled=0\n");
+                runRoot("chmod 644 " + LEARN_CONF + " 2>/dev/null");
+            }
+        }).start();
+    }
+
+    /** 读学习样本 + 计算学习曲线，喂给 CurveView */
+    private void loadLearnData() {
+        new Thread(new Runnable() {
+            public void run() {
+                String text = runRoot("cat " + LEARN_CSV + " 2>/dev/null");
+                final float[][] pts = parseLearnCsv(text);
+                ui.post(new Runnable() {
+                    public void run() {
+                        if (mode() != MODE_LEARN) return;
+                        applyLearnToView(pts);
+                    }
+                });
+            }
+        }).start();
+    }
+
+    private int mode() { return mainMode; }
+
+    /** 解析 learn.csv → [n][4]: ts, lux, base, tgt */
+    private float[][] parseLearnCsv(String text) {
+        if (text == null) return new float[0][];
+        String[] lines = text.split("\n");
+        java.util.ArrayList<float[]> out = new java.util.ArrayList<float[]>();
+        for (int i = 0; i < lines.length; i++) {
+            String l = lines[i].trim();
+            if (l.length() == 0) continue;
+            String[] p = l.split(",");
+            if (p.length < 4) continue;
+            try {
+                out.add(new float[]{Float.parseFloat(p[0]), Float.parseFloat(p[1]),
+                        Float.parseFloat(p[2]), Float.parseFloat(p[3])});
+            } catch (Throwable ignored) {}
+        }
+        int n = out.size();
+        float[][] r = new float[n][];
+        for (int i = 0; i < n; i++) r[i] = out.get(i);
+        return r;
+    }
+
+    /** 学习曲线 = 保存曲线 + 学习偏移（按 lux 邻近 + 时间衰减加权），并喂散点 */
+    private void applyLearnToView(float[][] pts) {
+        if (cv == null) return;
+        int n = pts.length;
+        float[] pl = new float[n], pt = new float[n];
+        for (int i = 0; i < n; i++) { pl[i] = pts[i][1]; pt[i] = pts[i][3]; }
+        cv.setLearnPoints(pl, pt);
+        // 学习曲线：24 点对数采样
+        float lm = cv.getLuxMax() > 0 ? cv.getLuxMax() : 4095.9f;
+        int N = 24;
+        float[] cx2 = new float[N], cy2 = new float[N];
+        long now = System.currentTimeMillis();
+        for (int i = 0; i < N; i++) {
+            float lx = (float) Math.pow(10, (Math.log10(lm)) * i / (N - 1));
+            cx2[i] = lx;
+            double sw = 0, sd = 0;
+            float lg = (float) Math.log10(Math.max(0.1f, lx));
+            for (int j = 0; j < n; j++) {
+                float sLux = pts[j][1];
+                if (sLux <= 0f) continue;
+                float d = Math.abs((float) Math.log10(sLux) - lg);
+                if (d > 0.7f) continue;
+                double ageDays = (now - (long) pts[j][0]) / 86400000.0;
+                double w = Math.exp(-d * 2.0) * Math.exp(-ageDays / 14.0);
+                sw += w;
+                sd += w * (pts[j][3] - pts[j][2]);
+            }
+            float base = savedBaseAt(lx);
+            float v = sw > 1e-6 ? base + (float) (sd / sw) : base;
+            cy2[i] = Math.max(0f, Math.min(255f, v));
+        }
+        cv.setLearnCurve(cx2, cy2);
+    }
+
+    /** 保存曲线在某 lux 的亮度（基底） */
+    private float savedBaseAt(float lx) {
+        if (savedIsDelta) {
+            float sv = cv.savedAt(lx);
+            return sv;
+        }
+        if (savedAbsX != null && savedAbsY != null && savedAbsX.length >= 2) {
+            return interpPoints(savedAbsX, savedAbsY, lx);
+        }
+        return 0f;
+    }
+
     /** 切换主模式（曲线/偏移/自动/学习） */
     private void setMainMode(int m) {
         if (cv == null) return;
@@ -1543,6 +1670,10 @@ public class CurveActivity extends Activity implements CurveView.Listener, Senso
         mainMode = m;
         if (old == MODE_AUTO && m != MODE_AUTO && autoPanel != null) {
             autoPanel.setVisibility(View.GONE);
+        }
+        if (old == MODE_LEARN && m != MODE_LEARN) {
+            cv.setLearnMode(false);
+            setLearnHook(false);
         }
 
         if (m == MODE_AUTO) {
@@ -1556,9 +1687,15 @@ public class CurveActivity extends Activity implements CurveView.Listener, Senso
             rebuildAutoList();
             if (autoRules == null) loadAutoRules();
         } else if (m == MODE_LEARN) {
+            if (chartCard != null) chartCard.setVisibility(View.VISIBLE);
             cv.setBoardOnly(false);
-            if (chartCard != null) chartCard.setVisibility(View.GONE);
-            if (tvLegend != null) tvLegend.setVisibility(View.GONE);
+            cv.setLearnMode(true);
+            if (toolsBar != null) toolsBar.setVisibility(View.GONE);
+            if (zoomBarV != null) zoomBarV.setVisibility(View.GONE);
+            if (tvFormula != null) tvFormula.setVisibility(View.GONE);
+            if (tvLegend != null) tvLegend.setVisibility(View.VISIBLE);
+            setLearnHook(true);
+            loadLearnData();
         } else {
             if (chartCard != null) chartCard.setVisibility(View.VISIBLE);
             cv.setBoardOnly(false);
@@ -3141,6 +3278,10 @@ public class CurveActivity extends Activity implements CurveView.Listener, Senso
             reloadSamples();
             cv.pumpHeldLux();      // 按系统节拍采纳待定环境光
             updateInfo();          // 让黄横线/信息区跟随系统实时亮度
+            if (mainMode == MODE_LEARN && System.currentTimeMillis() - learnReloadTs > 2500L) {
+                learnReloadTs = System.currentTimeMillis();
+                loadLearnData();
+            }
             ui.postDelayed(this, 2000L);
         }
     };
@@ -3637,7 +3778,13 @@ public class CurveActivity extends Activity implements CurveView.Listener, Senso
         String[] names; int[] cols; String[] marks;
         float l = lux >= 0 ? lux : 0f;
         String[] vals;
-        if (cv.isDelta()) {
+        if (cv.isLearnMode()) {
+            names = new String[]{"保存曲线", "学习曲线", "当前亮度"};
+            cols = new int[]{0xFF7A8699, 0xFF5B9DFF, 0xFFFFC65C};
+            marks = new String[]{"┈", "━", "┈"};
+            float now = cv.readSysBright();
+            vals = new String[]{num(savedBaseAt(l)), num(cv.learnCurveAt(l)), now >= 0f ? num(now) : "--"};
+        } else if (cv.isDelta()) {
             names = new String[]{"已偏移度数", "原机亮度", "预期亮度", "当前亮度"};
             cols  = new int[]{0xFF8C6BFF, 0xFF7A8699, 0xFF4FD1C5, 0xFFFFC65C};
             marks = new String[]{"┈", "┈", "┈", "┈"};
@@ -3978,6 +4125,9 @@ public class CurveActivity extends Activity implements CurveView.Listener, Senso
     @Override
     protected void onDestroy() {
         super.onDestroy();
-        if (isFinishing()) clearPreview();
+        if (isFinishing()) {
+            clearPreview();
+            if (mainMode == MODE_LEARN) setLearnHook(false);
+        }
     }
 }

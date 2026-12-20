@@ -8,6 +8,7 @@ import java.util.ArrayList;
 import com.operit.lspfix.brightness.auto.AutoEngine;
 import com.operit.lspfix.brightness.auto.AutoRuntime;
 import com.operit.lspfix.brightness.auto.AutoState;
+import com.operit.lspfix.brightness.auto.Rule;
 import com.operit.lspfix.brightness.auto.RuleStore;
 
 import de.robv.android.xposed.IXposedHookLoadPackage;
@@ -117,6 +118,17 @@ public class BrightnessHook implements IXposedHookLoadPackage {
     private static volatile int lastSlot = -1;
     private static volatile long lastHitTs = 0L;
 
+    // ---- 学习模式（独立模式）：不控曲线，只在用户手动调亮度时记样本并即时按样本偏移输出 ----
+    private static final String LEARN_CONF = "/data/system/brightness_learn.conf";
+    private static final String LEARN_CSV = "/data/system/brightness_learn.csv";
+    private static volatile boolean LEARN_ON = false;
+    private static volatile long learnConfMtime = Long.MIN_VALUE;
+    private static final java.util.ArrayList<float[]> LEARN_SAMPLES = new java.util.ArrayList<float[]>();
+    private static volatile float lastOut255 = -1f;
+    private static volatile long lastLearnWrite = 0L;
+    private static volatile float learnPendTgt = -1f;
+    private static volatile long learnPendSince = 0L;
+
     @Override
     public void handleLoadPackage(XC_LoadPackage.LoadPackageParam lpparam) throws Throwable {
         if (!"android".equals(lpparam.packageName)) return;
@@ -164,6 +176,23 @@ public class BrightnessHook implements IXposedHookLoadPackage {
                                     if (exportSystemCurve(inst2) == null) loadSysCurve(inst2);
                                 }
                                 maybeReload();
+                                ensureLearnLoaded();
+                                if (LEARN_ON) {
+                                    Object r0 = param.getResult();
+                                    if (!(r0 instanceof Float)) return;
+                                    float v0 = (Float) r0;
+                                    if (Float.isNaN(v0)) return;
+                                    float lux0 = readLux(param.thisObject);
+                                    if (lux0 < 0f) return;
+                                    lastLuxLogged = lux0;
+                                    float lo0 = learnOut255(lux0) / 255f;
+                                    if (lo0 < 0f) lo0 = 0f;
+                                    if (lo0 > 1f) lo0 = 1f;
+                                    lastOut255 = lo0 * 255f;
+                                    param.setResult(lo0);
+                                    writeHit(lux0, v0, lo0);
+                                    return;   // 学习模式独立：不走其他模式/规则
+                                }
                                 if (!ENABLED || !HAS_CURVE) return;
                                 // 规则层可能要求暂停模块或交还原生亮度，这两种都不覆盖系统值
                                 AutoRuntime AR = AutoRuntime.I;
@@ -236,6 +265,163 @@ public class BrightnessHook implements IXposedHookLoadPackage {
 
         writeHeartbeat(hookedCount > 0 ? ("hooked-" + hookedCount) : "hooked-nomethod");
         startWatcher();
+    }
+
+    // ---------- 学习模式 ----------
+    static void ensureLearnLoaded() {
+        try {
+            long mt = lastMtimeOf(LEARN_CONF);
+            if (mt != learnConfMtime) {
+                learnConfMtime = mt;
+                boolean on = false;
+                String t = readSmallText(LEARN_CONF);
+                if (t != null) {
+                    for (String line : t.split("\n")) {
+                        line = line.trim();
+                        if (line.startsWith("enabled=")) {
+                            String v = line.substring(8).trim();
+                            on = !("0".equals(v) || "false".equalsIgnoreCase(v));
+                        }
+                    }
+                }
+                if (on != LEARN_ON) {
+                    LEARN_ON = on;
+                    dbg("learn mode " + (on ? "ON" : "OFF"));
+                    if (on && LEARN_SAMPLES.isEmpty()) loadLearnSamples();
+                }
+            }
+        } catch (Throwable ignored) {}
+    }
+
+    private static String readAllText(String path) {
+        try {
+            java.io.File f = new java.io.File(path);
+            if (!f.exists() || f.length() <= 0) return null;
+            long len = Math.min(f.length(), 512 * 1024L);
+            byte[] b = new byte[(int) len];
+            java.io.FileInputStream in = new java.io.FileInputStream(f);
+            int off = 0, n;
+            while (off < b.length && (n = in.read(b, off, b.length - off)) > 0) off += n;
+            in.close();
+            return new String(b, 0, off, "UTF-8");
+        } catch (Throwable t) {
+            return null;
+        }
+    }
+
+    private static void loadLearnSamples() {
+        try {
+            String t = readAllText(LEARN_CSV);
+            if (t == null) return;
+            LEARN_SAMPLES.clear();
+            for (String line : t.split("\n")) {
+                String[] p = line.trim().split(",");
+                if (p.length < 4) continue;
+                try {
+                    LEARN_SAMPLES.add(new float[]{
+                            Float.parseFloat(p[0]), Float.parseFloat(p[1]),
+                            Float.parseFloat(p[2]), Float.parseFloat(p[3])});
+                } catch (Throwable ignored) {}
+            }
+            if (LEARN_SAMPLES.size() > 500) {
+                while (LEARN_SAMPLES.size() > 500) LEARN_SAMPLES.remove(0);
+            }
+            dbg("learn samples loaded " + LEARN_SAMPLES.size());
+        } catch (Throwable ignored) {}
+    }
+
+    /** 保存曲线在当前 lux 处的亮度值（0~255） */
+    private static float savedCurve255(float lux) {
+        if (ABS) return evalCurve(lux);
+        float base = sysBaseBrightness(lux);
+        if (base < 0f) return evalCurve(lux);
+        float dv = HAS_DELTA ? evalDelta(lux) : DELTA_VALUE;
+        return base * 255f + dv;
+    }
+
+    /** 学习到的偏移：按 lux 接近程度 + 时间衰减加权平均；无样本返回 NaN */
+    private static float learnDelta(float lux) {
+        if (LEARN_SAMPLES.isEmpty() || lux <= 0f) return Float.NaN;
+        long now = System.currentTimeMillis();
+        double sw = 0, sd = 0;
+        float lg = (float) Math.log10(Math.max(0.1f, lux));
+        for (int i = 0; i < LEARN_SAMPLES.size(); i++) {
+            float[] smp = LEARN_SAMPLES.get(i);
+            float sLux = smp[1], sBase = smp[2], sTgt = smp[3];
+            if (sLux <= 0f) continue;
+            float d = Math.abs((float) Math.log10(sLux) - lg);
+            if (d > 0.7f) continue;
+            double ageDays = (now - (long) smp[0]) / 86400000.0;
+            double w = Math.exp(-d * 2.0) * Math.exp(-ageDays / 14.0);
+            sw += w;
+            sd += w * (sTgt - sBase);
+        }
+        if (sw <= 1e-6) return Float.NaN;
+        return (float) (sd / sw);
+    }
+
+    /** 学习模式输出（0~255）：保存曲线 + 学到的偏移，即时生效 */
+    private static float learnOut255(float lux) {
+        float base = savedCurve255(lux);
+        float d = learnDelta(lux);
+        float v = Float.isNaN(d) ? base : base + d;
+        if (v < 0f) v = 0f;
+        if (v > 255f) v = 255f;
+        return v;
+    }
+
+    /** 学习模式：观察系统 screen_brightness 是否被用户改动，稳定后记一条样本 */
+    private static volatile float learnLastSb = -1f;
+    private static volatile long learnLastSbTs = 0L;
+
+    private static void learnTick() {
+        try {
+            if (!LEARN_ON) { learnPendTgt = -1f; learnLastSb = -1f; return; }
+            float sb = currentBrightness();
+            if (sb < 0f) return;
+            long now = System.currentTimeMillis();
+            if (learnLastSb < 0f) { learnLastSb = sb; learnLastSbTs = now; return; }
+            if (Math.abs(sb - learnLastSb) > 2f) {
+                // 值刚变：记为候选，开始等待稳定
+                learnLastSb = sb;
+                learnLastSbTs = now;
+                learnPendTgt = sb;
+                learnPendSince = now;
+                return;
+            }
+            if (learnPendTgt < 0f) return;
+            if (Math.abs(sb - learnPendTgt) > 3f) { learnPendTgt = sb; learnPendSince = now; return; }
+            if (now - learnPendSince < 4000L) return;       // 等稳定 4 秒（滑条拖动会连续变）
+            if (now - lastLearnWrite < 8000L) return;
+            Object abc = pickActive();
+            float lux = abc != null ? readLux(abc) : -1f;
+            if (lux < 0f) lux = lastLuxLogged;
+            if (lux <= 0f) { learnPendTgt = -1f; return; }
+            float base = savedCurve255(lux);
+            // 用户调到的值与我们当前输出接近 → 不算手动调整（只是系统自己的波动）
+            float model = learnOut255(lux);
+            if (Math.abs(sb - model) < 10f) { learnPendTgt = -1f; return; }
+            lastLearnWrite = now;
+            float[] smp = new float[]{now, lux, base, sb};
+            LEARN_SAMPLES.add(smp);
+            if (LEARN_SAMPLES.size() > 500) LEARN_SAMPLES.remove(0);
+            appendLearnSample(now, lux, base, sb);
+            dbg("learn sample lux=" + lux + " base=" + base + " tgt=" + sb + " model=" + model);
+            learnPendTgt = -1f;
+            triggerRecompute();
+        } catch (Throwable ignored) {}
+    }
+
+    private static volatile float lastLuxLogged = -1f;
+
+    private static void appendLearnSample(long ts, float lux, float base, float tgt) {
+        try {
+            java.io.FileOutputStream o = new java.io.FileOutputStream(LEARN_CSV, true);
+            o.write((ts + "," + fmtNum(lux) + "," + fmtNum(base) + "," + fmtNum(tgt) + "\n").getBytes("UTF-8"));
+            o.getFD().sync();
+            o.close();
+            try { Runtime.getRuntime().exec(new String[]{"chmod", "644", LEARN_CSV}).waitFor(); } catch (Throwable ignored) {}
+        } catch (Throwable ignored) {}
     }
 
     /** 心跳：用文件落盘的方式证明 hook 真的跑过（LSPosed 自身日志不可靠） */
@@ -737,6 +923,23 @@ public class BrightnessHook implements IXposedHookLoadPackage {
     private static void triggerRecompute() {
         Object abc = pickActive();
         if (abc == null) { dbg("recompute: abc=null"); return; }
+        ensureLearnLoaded();
+        if (LEARN_ON) {
+            try {
+                float luxL = readLux(abc);
+                if (luxL < 0f) return;
+                lastLuxLogged = luxL;
+                float outL = learnOut255(luxL) / 255f;
+                if (outL < 0f) outL = 0f;
+                if (outL > 1f) outL = 1f;
+                lastOut255 = outL * 255f;
+                XposedHelpers.setFloatField(abc, "mScreenAutoBrightness", outL);
+                Object cbL = XposedHelpers.getObjectField(abc, "mCallbacks");
+                if (cbL != null) XposedHelpers.callMethod(cbL, "updateBrightness");
+                dbg("learn force set " + outL + " lux=" + luxL);
+            } catch (Throwable t) { dbg("learn force fail " + t); }
+            return;
+        }
         // 规则里可能把模块暂停，或者把亮度交还原生。这两种都不再写字段
         AutoRuntime AR = AutoRuntime.I;
         if (AR.disabled) { dbg("recompute: 规则暂停模块，跳过"); return; }
@@ -793,6 +996,31 @@ public class BrightnessHook implements IXposedHookLoadPackage {
         } else {
             dbg("force path skipped: valid=" + valid + " lux=" + lux);
         }
+    }
+
+    // ---- 自动规则按需：没有启用规则就不采集状态/不评估 ----
+    private static volatile long autoRulesMt = Long.MIN_VALUE;
+    private static volatile boolean autoRulesActive = false;
+
+    private static boolean hasEnabledRules() {
+        try {
+            long mt = lastMtimeOf(RuleStore.CONF_RULES);
+            if (mt != autoRulesMt) {
+                autoRulesMt = mt;
+                boolean any = false;
+                if (mt > 0L) {
+                    java.util.List<Rule> rs = RuleStore.load(RuleStore.CONF_RULES);
+                    if (rs != null) {
+                        for (int i = 0; i < rs.size(); i++) {
+                            if (rs.get(i).enabled && !rs.get(i).conds.isEmpty()) { any = true; break; }
+                        }
+                    }
+                }
+                autoRulesActive = any;
+                dbg("auto rules active=" + any);
+            }
+            return autoRulesActive;
+        } catch (Throwable t) { return false; }
     }
 
     /** 守护线程：每秒 stat 配置 mtime，变化就主动重算（不能依赖被 hook 方法被调用） */
@@ -953,22 +1181,27 @@ public class BrightnessHook implements IXposedHookLoadPackage {
                             // 优先级：DisplayDeviceConfig 真机曲线 > 反射 mapper 默认配置 > 内置表
                             if (exportSystemCurve(abc) == null) loadSysCurve(abc);
                         }
-                        // 规则条件的状态采集（异常全吞，不影响主流程）
-                        pollAutoState();
-                        // 驱动自动化规则。变化了就立刻重算，不用等配置变
+                        // 学习模式：观察用户手动调整并记样本（未开启时立即返回）
+                        try { ensureLearnLoaded(); if (LEARN_ON) learnTick(); } catch (Throwable ignored) {}
+                        // 自动规则按需：没有启用中的规则 → 不采集状态、不评估
                         boolean autoChanged = false;
-                        try {
-                            AutoState st = AutoRuntime.snapshot(readLux(abc), currentBrightness());
-                            autoChanged = AUTO.tick(st, AutoRuntime.I, RuleStore.CONF_RULES);
-                            if (autoChanged) {
-                                AutoRuntime R = AutoRuntime.I;
-                                dbg("auto changed rules=" + AUTO.rules().size()
-                                        + " disabled=" + R.disabled + " intervene=" + R.intervene
-                                        + " offset=" + R.offset + " fixed=" + R.fixed
-                                        + " lo=" + R.clampLo + " hi=" + R.clampHi
-                                        + " mode=" + R.modeOverride());
-                            }
-                        } catch (Throwable t) { dbg("auto tick fail " + t); }
+                        if (hasEnabledRules()) {
+                            // 规则条件的状态采集（异常全吞，不影响主流程）
+                            pollAutoState();
+                            // 驱动自动化规则。变化了就立刻重算，不用等配置变
+                            try {
+                                AutoState st = AutoRuntime.snapshot(readLux(abc), currentBrightness());
+                                autoChanged = AUTO.tick(st, AutoRuntime.I, RuleStore.CONF_RULES);
+                                if (autoChanged) {
+                                    AutoRuntime R = AutoRuntime.I;
+                                    dbg("auto changed rules=" + AUTO.rules().size()
+                                            + " disabled=" + R.disabled + " intervene=" + R.intervene
+                                            + " offset=" + R.offset + " fixed=" + R.fixed
+                                            + " lo=" + R.clampLo + " hi=" + R.clampHi
+                                            + " mode=" + R.modeOverride());
+                                }
+                            } catch (Throwable t) { dbg("auto tick fail " + t); }
+                        }
                         // 切方案：命中集合变化后，把对应槽文件载入生效配置。
                         // 早期只把槽号记在 AutoRuntime.slot 里，没有真正的加载动作，
                         // 导致「切方案」永远不会生效。

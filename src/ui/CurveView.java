@@ -66,6 +66,30 @@ public class CurveView extends View {
         invalidate();
     }
 
+    // ---- 学习模式（只读图表：保存曲线 + 学习曲线 + 手动调整点） ----
+    private boolean learnMode = false;
+    private float[] learnXs = null, learnYs = null, learnMs = null;
+    private float[] lrnPtLux = null, lrnPtTgt = null;
+    public void setLearnMode(boolean b) {
+        learnMode = b;
+        locked = b;
+        if (b) sel = -1;
+        invalidate();
+    }
+    public boolean isLearnMode() { return learnMode; }
+    public float learnCurveAt(float lux) {
+        if (learnXs == null || learnYs == null || learnXs.length < 2) return Float.NaN;
+        return evalSpline(learnXs, learnYs, learnMs, lux);
+    }
+    public void setLearnCurve(float[] xs, float[] ys) {
+        learnXs = xs; learnYs = ys;
+        learnMs = (xs != null && ys != null && xs.length >= 2) ? pchipSlopesStatic(xs, ys) : null;
+        invalidate();
+    }
+    public void setLearnPoints(float[] lux, float[] tgt) {
+        lrnPtLux = lux; lrnPtTgt = tgt; invalidate();
+    }
+
     /** 基准曲线在给定 lux 的值：偏移模式恒为已保存增量，曲线模式为已保存曲线插值 */
     private float baseValAt(float lux) {
         if (delta) return getBaseLevel();
@@ -332,6 +356,54 @@ public class CurveView extends View {
      * 再从横线上离曲线取样点最近的一端接一条斜细线，指到它代表的那条曲线上。
      * anchor[i] = {x, y} 为曲线取样点。横线/斜线均 0.8dp 半透明，颜色取各自线色。
      */
+    /** 学习模式只读绘制：灰虚线=保存曲线（基底），蓝实线=学习曲线，橙点=手动调整记录 */
+    private void drawLearn(Canvas c) {
+        float lo = luxLo(), hi = effMax();
+        if (hi <= lo) return;
+        int N = Math.max(160, (int) plotW);
+        double llo = Math.log10(lo), lhi = Math.log10(hi);
+
+        Paint gp = new Paint(Paint.ANTI_ALIAS_FLAG);
+        gp.setStyle(Paint.Style.STROKE);
+        gp.setColor(0xFF7A8699);
+        gp.setStrokeWidth(1.4f * dp);
+        gp.setPathEffect(new android.graphics.DashPathEffect(new float[]{8 * dp, 6 * dp}, 0));
+        Path bp = new Path();
+        for (int i = 0; i <= N; i++) {
+            double lg = llo + (lhi - llo) * i / N;
+            float lx = (float) Math.pow(10, lg);
+            float y = Y(clamp01to255(savedAt(lx)));
+            if (i == 0) bp.moveTo(X(lx), y); else bp.lineTo(X(lx), y);
+        }
+        c.drawPath(bp, gp);
+
+        if (learnXs != null && learnYs != null && learnXs.length >= 2) {
+            Paint lp = new Paint(Paint.ANTI_ALIAS_FLAG);
+            lp.setStyle(Paint.Style.STROKE);
+            lp.setColor(0xFF5B9DFF);
+            lp.setStrokeWidth(2.2f * dp);
+            Path cp = new Path();
+            for (int i = 0; i <= N; i++) {
+                double lg = llo + (lhi - llo) * i / N;
+                float lx = (float) Math.pow(10, lg);
+                float y = Y(clamp01to255(evalSpline(learnXs, learnYs, learnMs, lx)));
+                if (i == 0) cp.moveTo(X(lx), y); else cp.lineTo(X(lx), y);
+            }
+            c.drawPath(cp, lp);
+        }
+
+        if (lrnPtLux != null && lrnPtTgt != null) {
+            for (int i = 0; i < lrnPtLux.length; i++) {
+                float lx = lrnPtLux[i];
+                if (lx < lo || lx > hi) continue;
+                boolean last = (i == lrnPtLux.length - 1);
+                Paint ap = new Paint(Paint.ANTI_ALIAS_FLAG);
+                ap.setColor(last ? 0xFFFFC65C : 0xCCFF8A65);
+                c.drawCircle(X(lx), Y(clamp01to255(lrnPtTgt[i])), (last ? 6f : 4f) * dp, ap);
+            }
+        }
+    }
+
     private void drawTagsWithLeader(Canvas c, String[] texts, float[] lineYs, int[] cols,
                                     float[] cxs, boolean[] above, float[][] anchor) {
         int n = texts.length;
@@ -969,6 +1041,8 @@ public class CurveView extends View {
         // 底板模式：网格与坐标轴已经画完，到这里就结束，
         // 后面的曲线、点、标签、高亮全部跳过（自动页把这块当底版用）
         if (boardOnly) return;
+
+        if (learnMode) { drawLearn(c); return; }
 
         {
             if (ms != null) {
