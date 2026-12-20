@@ -128,7 +128,12 @@ public class BrightnessHook implements IXposedHookLoadPackage {
 
         final String cn = "com.android.server.display.AutomaticBrightnessController";
         int hookedCount = 0;
-        String[] hookTargets = new String[]{cn, "com.android.server.display.brightness.strategy.AutomaticBrightnessStrategy"};
+        // 跨 ROM / 跨版本候选列表：哪个存在挂哪个，新版本类名变化时在这里追加
+        String[] hookTargets = new String[]{
+                cn,
+                "com.android.server.display.brightness.strategy.AutomaticBrightnessStrategy",
+                "com.android.server.display.BrightnessMappingStrategy",
+                "com.android.server.display.brightness.BrightnessMapper"};
         for (String target : hookTargets) {
             try {
                 Class<?> c = XposedHelpers.findClass(target, lpparam.classLoader);
@@ -211,7 +216,23 @@ public class BrightnessHook implements IXposedHookLoadPackage {
                 XposedBridge.log(TAG + ": findClass fail " + target + " " + t);
             }
         }
-        if (hookedCount == 0) XposedBridge.log(TAG + ": WARN no target method");
+        if (hookedCount == 0) {
+            XposedBridge.log(TAG + ": WARN no target method");
+            // 诊断辅助：把 display 包里实际存在的类 dump 到 dbg，远程报障一眼定位新类名
+            StringBuilder found = new StringBuilder("no-target found-classes:");
+            String[] probes = {
+                    "com.android.server.display.AutomaticBrightnessController",
+                    "com.android.server.display.BrightnessMappingStrategy",
+                    "com.android.server.display.brightness.BrightnessMapper",
+                    "com.android.server.display.brightness.strategy.AutomaticBrightnessStrategy",
+                    "com.android.server.display.DisplayPowerController",
+                    "com.android.server.display.DisplayPowerController2"};
+            for (String probe : probes) {
+                try { XposedHelpers.findClass(probe, lpparam.classLoader); found.append(' ').append(probe); }
+                catch (Throwable absent) { found.append(" !").append(probe.substring(probe.lastIndexOf('.') + 1)); }
+            }
+            dbg(found.toString());
+        }
 
         writeHeartbeat(hookedCount > 0 ? ("hooked-" + hookedCount) : "hooked-nomethod");
         startWatcher();
@@ -676,8 +697,32 @@ public class BrightnessHook implements IXposedHookLoadPackage {
      */
     private static void dbg(String msg) {
         try {
-            java.io.FileOutputStream o = new java.io.FileOutputStream("/data/system/brightness_dbg.txt", true);
-            o.write((System.currentTimeMillis() + " " + msg + "\n").getBytes("UTF-8"));
+            // 2026-12-20：append 模式在部分 ROM 的 SELinux 策略下对 system_server 静默失败
+            // （心跳/覆写可写、追加被拒），改为「读全文+覆写」，顺便做 200KB 截断。
+            String path = "/data/system/brightness_dbg.txt";
+            String old = "";
+            try {
+                java.io.FileInputStream in = new java.io.FileInputStream(path);
+                byte[] b = new byte[200000];
+                int n = in.read(b);
+                in.close();
+                if (n > 0) old = new String(b, 0, n, "UTF-8");
+            } catch (Throwable ignored) {}
+            String line = System.currentTimeMillis() + " " + msg + "\n";
+            if (old.length() > 180000) old = old.substring(old.length() - 100000);
+            java.io.FileOutputStream o = new java.io.FileOutputStream(path, false);
+            o.write((old + line).getBytes("UTF-8"));
+            o.getFD().sync();
+            o.close();
+            try { Runtime.getRuntime().exec(new String[]{"chmod", "644", path}).waitFor(); } catch (Throwable ignored) {}
+        } catch (Throwable t) { dbgFail(t); }
+    }
+
+    /** dbg 失败时把异常写进心跳文件（心跳覆写模式已验证可写），供远程诊断 */
+    private static void dbgFail(Throwable t) {
+        try {
+            java.io.FileOutputStream o = new java.io.FileOutputStream("/data/system/brightness_hook.txt", true);
+            o.write(("dbg-err=" + t + "\n").getBytes("UTF-8"));
             o.close();
         } catch (Throwable ignored) {}
     }
@@ -820,6 +865,22 @@ public class BrightnessHook implements IXposedHookLoadPackage {
         } catch (Throwable ignored) {}
     }
 
+    /** C1: hook（uid 1000 system）直写配置文件。
+     *  前提：App 侧已 chown system:system。失败返回 false（静默，不致命）。 */
+    private static boolean writeConfText(String text) {
+        java.io.FileOutputStream o = null;
+        try {
+            o = new java.io.FileOutputStream(confPath, false);
+            o.write(text.getBytes("UTF-8"));
+            o.getFD().sync();
+            return true;
+        } catch (Throwable t) {
+            return false;
+        } finally {
+            try { if (o != null) o.close(); } catch (Throwable ignored) {}
+        }
+    }
+
     private static String readSmallText(String path) {
         try {
             java.io.FileInputStream in = new java.io.FileInputStream(path);
@@ -915,9 +976,8 @@ public class BrightnessHook implements IXposedHookLoadPackage {
                             int want = AutoRuntime.I.slot;
                             if (want != lastSlot) {
                                 if (want >= 0) {
-                                    // 只读槽文件、在内存里应用。不写磁盘：
-                                    // hook 是 uid=1000，brightness.conf 属主 root/644，写必失败。
-                                    // 持久化由 App 侧负责（它有 root 通道）。
+                                    // 读槽文件、在内存里应用；C1 之后配置文件已 chown system:system，
+                                    // hook（uid 1000）可以回写磁盘持久化，重启不丢。
                                     String conf = AutoRuntime.readSlotAsConf(want, SLOT_DIR);
                                     if (conf == null) conf = AutoRuntime.readSlotAsConf(want, SLOT_DIR_OLD);
                                     boolean ok = false;
@@ -926,6 +986,9 @@ public class BrightnessHook implements IXposedHookLoadPackage {
                                             parseConfText(conf);
                                             // 让 reloadConfig 知道内存已换过，避免下一轮被磁盘旧内容覆盖
                                             confMtime = Long.MIN_VALUE;
+                                            // C1 回写：磁盘上的 brightness.conf 同步成槽内容（失败不致命）
+                                            boolean w = writeConfText(conf);
+                                            dbg("切方案 slot=" + want + " 回写=" + w);
                                             ok = true;
                                         } catch (Throwable t) { dbg("切方案解析失败 " + t); }
                                     }

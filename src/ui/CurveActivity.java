@@ -412,6 +412,9 @@ public class CurveActivity extends Activity implements CurveView.Listener, Senso
         }
         ensureSystemSnapshot();
 
+        // C2: 首启采集机型档案（拒绝采集则退出）
+        maybeCollectDeviceProfile();
+
         boolean showDensity = getPreferences(MODE_PRIVATE).getBoolean("show_density", true);
         cv.setShowMeasure(showDensity);
         floatTip = getPreferences(MODE_PRIVATE).getBoolean("float_tip", true);
@@ -902,6 +905,110 @@ public class CurveActivity extends Activity implements CurveView.Listener, Senso
      *   3) 内置九点表（兜底，与 NX769J 真机一致，但机型不确定时不保证）
      * 只要拿到更高的来源，就覆写升级，并写明 source= 方便排查。
      */
+    // ==================== C2 机型档案 ====================
+
+    /** 当前会话的机型档案（首启采集后常驻） */
+    private com.operit.lspfix.brightness.device.DeviceProfile deviceProfile;
+
+    /** 首启采集：没有本地档案时弹窗征求同意，拒绝则退出 */
+    private void maybeCollectDeviceProfile() {
+        deviceProfile = com.operit.lspfix.brightness.device.DeviceProfileStore.load(getFilesDir());
+        if (deviceProfile != null) {
+            mergeCommunityAsync(deviceProfile);
+            return;
+        }
+        new android.app.AlertDialog.Builder(this)
+                .setTitle("需要读取本机信息")
+                .setMessage("亮度管理需要读取以下本机数据（全部只存本机，不上传）：\n\n"
+                        + "· 光传感器量程\n"
+                        + "· 系统原厂亮度曲线\n"
+                        + "· 机型与系统版本\n\n"
+                        + "拒绝将无法使用本应用。之后可在设置页查看全部内容、选择是否上报。")
+                .setPositiveButton("同意并采集", (d, w) -> {
+                    deviceProfile = com.operit.lspfix.brightness.device.DeviceProfileStore.collect(this);
+                    com.operit.lspfix.brightness.device.DeviceProfileStore.save(getFilesDir(), deviceProfile);
+                    mergeCommunityAsync(deviceProfile);
+                    applyProfileToEditor();
+                    toastTop("机型档案已生成本地保存");
+                })
+                .setNegativeButton("拒绝并退出", (d, w) -> finishAffinity())
+                .setCancelable(false)
+                .show();
+    }
+
+    /** 后台拉社区库同机型 JSON 合并 notes（失败静默，不影响本地档案） */
+    private void mergeCommunityAsync(com.operit.lspfix.brightness.device.DeviceProfile p) {
+        new Thread(() -> {
+            org.json.JSONObject community = com.operit.lspfix.brightness.device.DeviceProfileStore
+                    .fetchCommunity(DEVICES_URL + p.model + ".json");
+            if (community != null) {
+                p.mergeCommunity(community);
+                com.operit.lspfix.brightness.device.DeviceProfileStore.save(getFilesDir(), p);
+            }
+        }).start();
+    }
+
+    /** 把档案里的量程喂给编辑器（原厂曲线只作展示基准，不改用户曲线） */
+    private void applyProfileToEditor() {
+        if (deviceProfile == null) return;
+        if (deviceProfile.sensorMaxRange > 0f && cv != null) {
+            cv.setLuxMax(deviceProfile.sensorMaxRange);
+        }
+    }
+
+    /** 设置页：机型档案卡片（查看/复制/上报/AI 指导） */
+    private void addDeviceProfileCard(LinearLayout box) {
+        if (deviceProfile == null) return;
+        box.addView(section("机型档案"));
+        box.addView(kvSmall(deviceProfile.model + " · Android " + deviceProfile.android
+                + (deviceProfile.verified ? " · 社区已收录" : " · 未收录（本机自采可用）")));
+        box.addView(kvSmall("传感器量程: " + deviceProfile.sensorMaxRange));
+        box.addView(kvSmall("原厂曲线: " + (deviceProfile.systemCurve.length() > 0
+                ? "已读取(" + deviceProfile.curveSource + ")" : "读取失败")));
+        if (deviceProfile.notesZh.length() > 0) {
+            box.addView(kvSmall("社区建议: " + deviceProfile.notesZh));
+        }
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setPadding(0, dp(4), 0, 0);
+        Button bCopy = pill("复制档案", false, v -> {
+            android.content.ClipboardManager cm = (android.content.ClipboardManager)
+                    getSystemService(Context.CLIPBOARD_SERVICE);
+            cm.setPrimaryClip(android.content.ClipData.newPlainText("profile", deviceProfile.toJson()));
+            toastTop("已复制，可粘贴核对或上报");
+        });
+        row.addView(bCopy, new LinearLayout.LayoutParams(dp(92), dp(30)));
+        Button bReport = pill("上报", false, v -> {
+            new android.app.AlertDialog.Builder(this)
+                    .setTitle("上报机型档案")
+                    .setMessage("以下内容将提交到 GitHub Issue（公开、不含个人数据）：\n\n"
+                            + deviceProfile.toJson())
+                    .setPositiveButton("打开 Issue 页", (d, w) -> {
+                        android.content.ClipboardManager cm = (android.content.ClipboardManager)
+                                getSystemService(Context.CLIPBOARD_SERVICE);
+                        cm.setPrimaryClip(android.content.ClipData.newPlainText("profile", deviceProfile.toJson()));
+                        try {
+                            startActivity(new android.content.Intent(android.content.Intent.ACTION_VIEW,
+                                    android.net.Uri.parse("https://github.com/GLTCS/brightness-manager/issues/new?title="
+                                            + java.net.URLEncoder.encode("[device] " + deviceProfile.model, "UTF-8"))));
+                        } catch (Throwable ignored) {}
+                    })
+                    .setNeutralButton("仅复制", (d, w) -> toastTop("已复制，可发给维护者"))
+                    .setNegativeButton("取消", null)
+                    .show();
+        });
+        row.addView(bReport, new LinearLayout.LayoutParams(dp(64), dp(30)));
+        Button bAi = pill("AI 指导", false, v -> {
+            android.content.ClipboardManager cm = (android.content.ClipboardManager)
+                    getSystemService(Context.CLIPBOARD_SERVICE);
+            cm.setPrimaryClip(android.content.ClipData.newPlainText("guide", deviceProfile.aiGuide()));
+            toastTop("指导文档已复制，发给你的 AI 即可");
+        });
+        row.addView(bAi, new LinearLayout.LayoutParams(dp(80), dp(30)));
+        box.addView(row);
+        box.addView(kvSmall("档案只存本机；上报完全自愿，不上报不影响任何功能。"));
+    }
+
     private void ensureSystemSnapshot() {
         File snap = new File(getFilesDir(), "system_snapshot.conf");
         String curSrc = snapshotSource();
@@ -1104,7 +1211,8 @@ public class CurveActivity extends Activity implements CurveView.Listener, Senso
                     try {
                         old.delete();
                         mark.createNewFile();
-                        runRoot("chmod 644 " + SLOT_DIR + "/*.conf 2>/dev/null ; true");
+                        runRoot("chmod 644 " + SLOT_DIR + "/*.conf 2>/dev/null"
+                                + " ; chown system:system " + SLOT_DIR + "/*.conf 2>/dev/null ; true");
                     } catch (Throwable ignored) {}
                 }
             }
@@ -2340,6 +2448,7 @@ public class CurveActivity extends Activity implements CurveView.Listener, Senso
 
         box.addView(section("设备"));
         box.addView(kv("型号", marketModel() + "  (" + Build.MODEL + ")"));
+        addDeviceProfileCard(box);
         box.addView(kv("厂商", Build.MANUFACTURER));
         box.addView(kv("Android", Build.VERSION.RELEASE + " (SDK " + Build.VERSION.SDK_INT + ")"));
         box.addView(kv("传感器量程", trim(cv.getLuxMax()) + " lux"));
@@ -3302,7 +3411,9 @@ public class CurveActivity extends Activity implements CurveView.Listener, Senso
             byte[] raw = content.getBytes("UTF-8");
             String b64 = android.util.Base64.encodeToString(raw, android.util.Base64.NO_WRAP);
             String cmd = "echo " + b64 + " | base64 -d > " + path
-                    + " && chmod 644 " + path;
+                    + " && chmod 644 " + path
+                    // C1: 归 system 所有，hook（uid 1000）可读写，切方案后磁盘可同步
+                    + " && chown system:system " + path;
             return runRoot(cmd) != null;
         } catch (Throwable t) {
             return false;
