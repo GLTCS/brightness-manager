@@ -917,13 +917,16 @@ public class CurveActivity extends Activity implements CurveView.Listener, Senso
             mergeCommunityAsync(deviceProfile);
             return;
         }
+        // 只弹一次：问过就不再打扰。拒绝过的用户可随时在设置页「机型档案」里补采。
+        if (getPreferences(MODE_PRIVATE).getBoolean("profile_asked", false)) return;
+        getPreferences(MODE_PRIVATE).edit().putBoolean("profile_asked", true).commit();
         new android.app.AlertDialog.Builder(this)
                 .setTitle("需要读取本机信息")
                 .setMessage("亮度管理需要读取以下本机数据（全部只存本机，不上传）：\n\n"
                         + "· 光传感器量程\n"
                         + "· 系统原厂亮度曲线\n"
                         + "· 机型与系统版本\n\n"
-                        + "拒绝将无法使用本应用。之后可在设置页查看全部内容、选择是否上报。")
+                        + "拒绝也可以正常使用，之后可在设置页「机型档案」里重新采集。")
                 .setPositiveButton("同意并采集", new android.content.DialogInterface.OnClickListener() {
                     public void onClick(DialogInterface d, int w) {
                         deviceProfile = com.operit.lspfix.brightness.device.DeviceProfileStore.collect(CurveActivity.this);
@@ -933,10 +936,9 @@ public class CurveActivity extends Activity implements CurveView.Listener, Senso
                         toastTop("机型档案已生成本地保存");
                     }
                 })
-                .setNegativeButton("拒绝并退出", new android.content.DialogInterface.OnClickListener() {
-                    public void onClick(DialogInterface d, int w) { finishAffinity(); }
+                .setNegativeButton("暂不", new android.content.DialogInterface.OnClickListener() {
+                    public void onClick(DialogInterface d, int w) { }
                 })
-                .setCancelable(false)
                 .show();
     }
 
@@ -962,9 +964,23 @@ public class CurveActivity extends Activity implements CurveView.Listener, Senso
         }
     }
 
-    /** 设置页：机型档案卡片（查看/复制/上报/AI 指导） */
+    /** 设置页：机型档案卡片（查看/复制/上报/AI 指导）；无档案时给一个手动采集按钮 */
     private void addDeviceProfileCard(LinearLayout box) {
-        if (deviceProfile == null) return;
+        if (deviceProfile == null) {
+            box.addView(section("机型档案"));
+            box.addView(kvSmall("尚未采集本机档案（不影响使用）。"));
+            box.addView(pill("采集机型档案", false, new View.OnClickListener() {
+                public void onClick(View v) {
+                    deviceProfile = com.operit.lspfix.brightness.device.DeviceProfileStore.collect(CurveActivity.this);
+                    com.operit.lspfix.brightness.device.DeviceProfileStore.save(getFilesDir(), deviceProfile);
+                    mergeCommunityAsync(deviceProfile);
+                    applyProfileToEditor();
+                    toastTop("机型档案已生成本地保存");
+                    showSettings();
+                }
+            }), new LinearLayout.LayoutParams(dp(120), dp(30)));
+            return;
+        }
         box.addView(section("机型档案"));
         box.addView(kvSmall(deviceProfile.model + " · Android " + deviceProfile.android
                 + (deviceProfile.verified ? " · 社区已收录" : " · 未收录（本机自采可用）")));
