@@ -440,19 +440,8 @@ public class BrightnessHook implements IXposedHookLoadPackage {
                 learnPendTgt = -1f; learnAdjInit = false;
                 return;
             }
-            long nowAlive = System.currentTimeMillis();
-            if (nowAlive - learnAppAliveTs > 5000L) {
-                learnAppAliveTs = nowAlive;
-                if (!appProcessAlive()) {
-                    learnAppMiss++;
-                    if (learnAppMiss >= 3) {
-                        dbg("learn auto OFF: app process gone");
-                        LEARN_ON = false;
-                        learnAppMiss = 0;
-                        return;
-                    }
-                } else learnAppMiss = 0;
-            }
+            // 注意：不再因为 App 进程消失就自动关学习。
+            // 用户切出去拖系统亮度条时 App 常被系统回收，那正是需要记录的时刻。
             // 只在系统自动亮度开启时学习：关掉自动亮度时不做任何记录/干预
             int bm = readBrightnessMode();
             if (bm != 1) {

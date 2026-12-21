@@ -1497,6 +1497,8 @@ public class CurveActivity extends Activity implements CurveView.Listener, Senso
     private static final String LEARN_CSV = "/data/system/brightness_learn.csv";
     /** 学习模式：是否已把「开启」写进 hook 配置（进入学习模式时写 enabled=1，退出写 0） */
     private long learnReloadTs = 0L;
+    private float[] luxLowCache = null, luxHighCache = null;
+    private long luxLinesTs = 0L;
     private LearnView learnView = null;
     private LinearLayout learnBar = null;
     private LinearLayout row2Box = null;
@@ -1506,6 +1508,8 @@ public class CurveActivity extends Activity implements CurveView.Listener, Senso
     private int mainMode = MODE_CURVE;
     /** 自动模式的卡片容器，叠在图表卡片上层 */
     private LinearLayout autoPanel = null;
+    /** 自动模式的外层 ScrollView（必须整层隐藏，否则透明的它会把下面图表的触摸全吃掉） */
+    private ScrollView autoScroll = null;
     /** 当前图表卡片，进自动模式时用来叠面板 */
     private FrameLayout chartCard = null;
     /** 图表卡上的撤销/重做工具条，自动页要隐藏 */
@@ -1648,6 +1652,11 @@ public class CurveActivity extends Activity implements CurveView.Listener, Senso
 
     /** 读历史 samples.csv 计算每小时暗/亮两条 lux 平均值（二聚类） */
     private void loadLuxLines(final float[][] pts, final Runnable onDone) {
+        if (luxLowCache != null && System.currentTimeMillis() - luxLinesTs < 60000L) {
+            if (learnView != null) learnView.setData(pts, luxLowCache, luxHighCache);
+            if (onDone != null) onDone.run();
+            return;
+        }
         new Thread(new Runnable() {
             public void run() {
                 final float[] low = new float[24], high = new float[24];
@@ -1697,6 +1706,8 @@ public class CurveActivity extends Activity implements CurveView.Listener, Senso
                         }
                     }
                 } catch (Throwable ignored) {}
+                luxLowCache = low; luxHighCache = high;
+                luxLinesTs = System.currentTimeMillis();
                 ui.post(new Runnable() {
                     public void run() {
                         if (learnView != null) learnView.setData(pts, low, high);
@@ -1798,8 +1809,9 @@ public class CurveActivity extends Activity implements CurveView.Listener, Senso
         if (cv == null) return;
         int old = mainMode;
         mainMode = m;
-        if (old == MODE_AUTO && m != MODE_AUTO && autoPanel != null) {
-            autoPanel.setVisibility(View.GONE);
+        if (old == MODE_AUTO && m != MODE_AUTO) {
+            if (autoPanel != null) autoPanel.setVisibility(View.GONE);
+            if (autoScroll != null) autoScroll.setVisibility(View.GONE);
         }
         if (old == MODE_LEARN && m != MODE_LEARN) {
             cv.setLearnMode(false);
@@ -1895,6 +1907,7 @@ public class CurveActivity extends Activity implements CurveView.Listener, Senso
         if (chartCard == null) return;
         if (autoPanel == null) {
             ScrollView sv = new ScrollView(this);
+            autoScroll = sv;
             sv.setFillViewport(true);
             sv.setVerticalScrollBarEnabled(false);
             autoPanel = new LinearLayout(this);
@@ -1908,6 +1921,7 @@ public class CurveActivity extends Activity implements CurveView.Listener, Senso
                     ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
         }
         autoPanel.setVisibility(View.VISIBLE);
+        if (autoScroll != null) autoScroll.setVisibility(View.VISIBLE);
     }
 
     /** 重绘自动页的卡片列表 */
