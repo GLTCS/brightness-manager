@@ -231,6 +231,7 @@ public class CurveActivity extends Activity implements CurveView.Listener, Senso
 
         // 第二排
         LinearLayout row2 = newRow();
+        row2Box = row2;
         addPill(row2, pill("加点", false, new View.OnClickListener() {
             public void onClick(View v) {
                 float l = lux >= 0f ? lux : 50f;
@@ -252,6 +253,22 @@ public class CurveActivity extends Activity implements CurveView.Listener, Senso
             public void onClick(View v) { showProfiles(); }
         }), 1f);
         root.addView(row2);
+
+        // 学习模式操作条（仅学习模式显示）：初始化 / 暂停
+        LinearLayout lb = new LinearLayout(this);
+        lb.setOrientation(LinearLayout.HORIZONTAL);
+        lb.setPadding(dp(8), dp(4), dp(8), 0);
+        lb.setVisibility(View.GONE);
+        Button bInit = pill("初始化", false, new View.OnClickListener() {
+            public void onClick(View v) { confirmLearnInit(); }
+        });
+        btnLearnPause = pill("暂停学习", false, new View.OnClickListener() {
+            public void onClick(View v) { toggleLearnPause(); }
+        });
+        addPill(lb, bInit, 1f);
+        addPill(lb, btnLearnPause, 1f);
+        learnBar = lb;
+        root.addView(lb);
 
         // 信息条
         LinearLayout infoBox = new LinearLayout(this);
@@ -303,6 +320,10 @@ public class CurveActivity extends Activity implements CurveView.Listener, Senso
         cv.setListener(this);
         cv.setBackgroundColor(Color.TRANSPARENT);
         card.addView(cv, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        learnView = new LearnView(this);
+        learnView.setVisibility(View.GONE);
+        card.addView(learnView, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
 
         // 撤销 / 重做 悬浮按钮
@@ -1476,6 +1497,11 @@ public class CurveActivity extends Activity implements CurveView.Listener, Senso
     private static final String LEARN_CSV = "/data/system/brightness_learn.csv";
     /** 学习模式：是否已把「开启」写进 hook 配置（进入学习模式时写 enabled=1，退出写 0） */
     private long learnReloadTs = 0L;
+    private LearnView learnView = null;
+    private LinearLayout learnBar = null;
+    private LinearLayout row2Box = null;
+    private boolean learnPaused = false;
+    private Button btnLearnPause = null;
 
     private int mainMode = MODE_CURVE;
     /** 自动模式的卡片容器，叠在图表卡片上层 */
@@ -1569,11 +1595,114 @@ public class CurveActivity extends Activity implements CurveView.Listener, Senso
     }
 
     /** 学习模式开关写进 hook 配置（/data/system/brightness_learn.conf） */
-    private void setLearnHook(final boolean on) {
+    private void setLearnHook(final boolean on) { setLearnHook(on, learnPaused); }
+
+    private void setLearnHook(final boolean on, final boolean paused) {
         new Thread(new Runnable() {
             public void run() {
-                writeRoot(LEARN_CONF, on ? "enabled=1\n" : "enabled=0\n");
+                String body = (on ? "enabled=1\n" : "enabled=0\n")
+                        + (paused ? "paused=1\n" : "paused=0\n");
+                writeRoot(LEARN_CONF, body);
                 runRoot("chmod 644 " + LEARN_CONF + " 2>/dev/null");
+            }
+        }).start();
+    }
+
+    private void refreshLearnPauseBtn() {
+        if (btnLearnPause != null) btnLearnPause.setText(learnPaused ? "继续学习" : "暂停学习");
+    }
+
+    private void toggleLearnPause() {
+        learnPaused = !learnPaused;
+        refreshLearnPauseBtn();
+        setLearnHook(true, learnPaused);
+        toastTop(learnPaused ? "已暂停学习（保持当前学习结果）" : "继续学习");
+    }
+
+    private void confirmLearnInit() {
+        new AlertDialog.Builder(this)
+                .setTitle("初始化学习")
+                .setMessage("清空所有学习记录，重新开始学习？\n\n（当前已学到的偏移会被清空，学习曲线回到保存曲线）")
+                .setPositiveButton("初始化", new DialogInterface.OnClickListener() {
+                    public void onClick(DialogInterface d, int w) {
+                        new Thread(new Runnable() {
+                            public void run() {
+                                runRoot("rm -f " + LEARN_CSV);
+                                // 重启开关让 hook 重新加载（空）样本
+                                writeRoot(LEARN_CONF, "enabled=0\npaused=0\n");
+                                try { Thread.sleep(400L); } catch (Throwable ignored) {}
+                                writeRoot(LEARN_CONF, "enabled=1\n" + (learnPaused ? "paused=1\n" : "paused=0\n"));
+                                ui.post(new Runnable() {
+                                    public void run() {
+                                        toastTop("学习记录已清空");
+                                        loadLearnData();
+                                    }
+                                });
+                            }
+                        }).start();
+                    }
+                })
+                .setNegativeButton("取消", null)
+                .show();
+    }
+
+    /** 读历史 samples.csv 计算每小时暗/亮两条 lux 平均值（二聚类） */
+    private void loadLuxLines(final float[][] pts, final Runnable onDone) {
+        new Thread(new Runnable() {
+            public void run() {
+                final float[] low = new float[24], high = new float[24];
+                for (int i = 0; i < 24; i++) { low[i] = Float.NaN; high[i] = Float.NaN; }
+                try {
+                    java.io.File f = SampleService.sampleFile(CurveActivity.this);
+                    if (f.exists()) {
+                        BufferedReader br = new BufferedReader(new FileReader(f));
+                        String l;
+                        java.util.ArrayList<java.util.ArrayList<Float>> bl =
+                                new java.util.ArrayList<java.util.ArrayList<Float>>();
+                        for (int i = 0; i < 24; i++) bl.add(new java.util.ArrayList<Float>());
+                        while ((l = br.readLine()) != null) {
+                            String[] q = l.split(",");
+                            if (q.length < 4) continue;
+                            try {
+                                float lx = Float.parseFloat(q[0]);
+                                int md = Integer.parseInt(q[2].trim());
+                                long ts = Long.parseLong(q[3].trim());
+                                if (md != 1 || lx <= 0f) continue;
+                                java.util.Calendar cal = java.util.Calendar.getInstance();
+                                cal.setTimeInMillis(ts);
+                                int h = cal.get(java.util.Calendar.HOUR_OF_DAY);
+                                bl.get(h).add((float) Math.log10(lx));
+                            } catch (Throwable ignored) {}
+                        }
+                        br.close();
+                        for (int h = 0; h < 24; h++) {
+                            java.util.ArrayList<Float> a = bl.get(h);
+                            if (a.size() < 200) continue;
+                            java.util.Collections.sort(a);
+                            float lo = a.get(a.size() / 4), hi = a.get(a.size() * 3 / 4);
+                            for (int it = 0; it < 20; it++) {
+                                double s0 = 0, s1 = 0; int c0 = 0, c1 = 0;
+                                for (int k = 0; k < a.size(); k++) {
+                                    float v = a.get(k);
+                                    if (Math.abs(v - lo) <= Math.abs(v - hi)) { s0 += v; c0++; }
+                                    else { s1 += v; c1++; }
+                                }
+                                if (c0 == 0 || c1 == 0) break;
+                                float nlo = (float) (s0 / c0), nhi = (float) (s1 / c1);
+                                if (Math.abs(nlo - lo) < 1e-5f && Math.abs(nhi - hi) < 1e-5f) { lo = nlo; hi = nhi; break; }
+                                lo = nlo; hi = nhi;
+                            }
+                            low[h] = (float) Math.pow(10, lo);
+                            high[h] = (float) Math.pow(10, hi);
+                        }
+                    }
+                } catch (Throwable ignored) {}
+                ui.post(new Runnable() {
+                    public void run() {
+                        if (learnView != null) learnView.setData(pts, low, high);
+                        if (onDone != null) onDone.run();
+                    }
+                });
             }
         }).start();
     }
@@ -1617,8 +1746,9 @@ public class CurveActivity extends Activity implements CurveView.Listener, Senso
         return r;
     }
 
-    /** 学习曲线 = 保存曲线 + 学习偏移（按 lux 邻近 + 时间衰减加权），并喂散点 */
+    /** 学习图：时间×lux 散点（颜色=亮度）+ 两条平均 lux 线 */
     private void applyLearnToView(float[][] pts) {
+        loadLuxLines(pts, null);
         if (cv == null) return;
         int n = pts.length;
         float[] pl = new float[n], pt = new float[n];
@@ -1673,7 +1803,14 @@ public class CurveActivity extends Activity implements CurveView.Listener, Senso
         }
         if (old == MODE_LEARN && m != MODE_LEARN) {
             cv.setLearnMode(false);
-            setLearnHook(false);
+            cv.setVisibility(View.VISIBLE);
+            if (learnView != null) learnView.setVisibility(View.GONE);
+            if (row2Box != null) row2Box.setVisibility(View.VISIBLE);
+            if (btnSave != null) btnSave.setVisibility(View.VISIBLE);
+            if (btnReset != null) btnReset.setVisibility(View.VISIBLE);
+            if (learnBar != null) learnBar.setVisibility(View.GONE);
+            setLearnHook(false, false);
+            learnPaused = false;
         }
 
         if (m == MODE_AUTO) {
@@ -1688,15 +1825,27 @@ public class CurveActivity extends Activity implements CurveView.Listener, Senso
             if (autoRules == null) loadAutoRules();
         } else if (m == MODE_LEARN) {
             if (chartCard != null) chartCard.setVisibility(View.VISIBLE);
-            cv.setBoardOnly(false);
             cv.setLearnMode(true);
+            cv.setVisibility(View.GONE);
+            if (learnView != null) learnView.setVisibility(View.VISIBLE);
             if (toolsBar != null) toolsBar.setVisibility(View.GONE);
             if (zoomBarV != null) zoomBarV.setVisibility(View.GONE);
             if (tvFormula != null) tvFormula.setVisibility(View.GONE);
-            if (tvLegend != null) tvLegend.setVisibility(View.VISIBLE);
-            setLearnHook(true);
+            if (tvLegend != null) tvLegend.setVisibility(View.GONE);
+            if (row2Box != null) row2Box.setVisibility(View.GONE);
+            if (btnSave != null) btnSave.setVisibility(View.GONE);
+            if (btnReset != null) btnReset.setVisibility(View.GONE);
+            if (learnBar != null) learnBar.setVisibility(View.VISIBLE);
+            refreshLearnPauseBtn();
+            setLearnHook(true, learnPaused);
             loadLearnData();
         } else {
+            cv.setVisibility(View.VISIBLE);
+            if (learnView != null) learnView.setVisibility(View.GONE);
+            if (row2Box != null) row2Box.setVisibility(View.VISIBLE);
+            if (btnSave != null) btnSave.setVisibility(View.VISIBLE);
+            if (btnReset != null) btnReset.setVisibility(View.VISIBLE);
+            if (learnBar != null) learnBar.setVisibility(View.GONE);
             if (chartCard != null) chartCard.setVisibility(View.VISIBLE);
             cv.setBoardOnly(false);
             if (toolsBar != null) toolsBar.setVisibility(View.VISIBLE);

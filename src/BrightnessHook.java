@@ -122,6 +122,7 @@ public class BrightnessHook implements IXposedHookLoadPackage {
     private static final String LEARN_CONF = "/data/system/brightness_learn.conf";
     private static final String LEARN_CSV = "/data/system/brightness_learn.csv";
     private static volatile boolean LEARN_ON = false;
+    private static volatile boolean LEARN_PAUSED = false;
     private static volatile long learnConfMtime = Long.MIN_VALUE;
     private static final java.util.ArrayList<float[]> LEARN_SAMPLES = new java.util.ArrayList<float[]>();
     private static volatile float lastOut255 = -1f;
@@ -287,20 +288,31 @@ public class BrightnessHook implements IXposedHookLoadPackage {
             if (mt != learnConfMtime) {
                 learnConfMtime = mt;
                 boolean on = false;
-                String t = readSmallText(LEARN_CONF);
+                boolean paused = false;
+                String t = readAllText(LEARN_CONF);
                 if (t != null) {
                     for (String line : t.split("\n")) {
                         line = line.trim();
                         if (line.startsWith("enabled=")) {
                             String v = line.substring(8).trim();
                             on = !("0".equals(v) || "false".equalsIgnoreCase(v));
+                        } else if (line.startsWith("paused=")) {
+                            String v = line.substring(7).trim();
+                            paused = ("1".equals(v) || "true".equalsIgnoreCase(v));
                         }
                     }
                 }
+                LEARN_PAUSED = paused;
                 if (on != LEARN_ON) {
                     LEARN_ON = on;
                     dbg("learn mode " + (on ? "ON" : "OFF"));
-                    if (on && LEARN_SAMPLES.isEmpty()) loadLearnSamples();
+                }
+                if (on) {
+                    loadLearnSamples();   // 每次开关/初始化都重读样本（文件不在则清空）
+                    learnPreview255 = -1f;
+                    learnPendChanged = false;
+                    learnPendAdj = Float.NaN;
+                    learnAdjInit = false;
                 }
             }
         } catch (Throwable ignored) {}
@@ -324,9 +336,9 @@ public class BrightnessHook implements IXposedHookLoadPackage {
 
     private static void loadLearnSamples() {
         try {
-            String t = readAllText(LEARN_CSV);
-            if (t == null) return;
             LEARN_SAMPLES.clear();
+            String t = readAllText(LEARN_CSV);
+            if (t == null) { dbg("learn samples loaded 0 (no file)"); return; }
             for (String line : t.split("\n")) {
                 String[] p = line.trim().split(",");
                 if (p.length < 4) continue;
@@ -415,6 +427,12 @@ public class BrightnessHook implements IXposedHookLoadPackage {
                 learnPendTgt = -1f; learnLastSb = -1f;
                 learnPendAdj = Float.NaN; learnAdjInit = false;
                 learnPreview255 = -1f; learnPendChanged = false;
+                return;
+            }
+            if (LEARN_PAUSED) {
+                // 暂停采样：保持当前学习输出，清掉拖动预览
+                learnPendAdj = Float.NaN; learnPendChanged = false; learnPreview255 = -1f;
+                learnPendTgt = -1f; learnAdjInit = false;
                 return;
             }
             long nowAlive = System.currentTimeMillis();
@@ -1213,13 +1231,16 @@ public class BrightnessHook implements IXposedHookLoadPackage {
         return 0f;
     }
 
-    /** 把系统滑块调整量叠加到 0~1 输出上：adj>0 变亮、adj<0 变暗（线性、单调） */
+    /** 系统滑块 adj 的有效幅度：满格 ±1 只允许推动 35% 的余量，避免一下顶到 255/0 */
+    private static final float ADJ_GAIN = 0.35f;
+
+    /** 把系统滑块调整量叠加到 0~1 输出上：adj>0 变亮、adj<0 变暗（线性、单调、有上限） */
     private static float applyAdj01(float out, float adj) {
         if (adj > 1f) adj = 1f;
         if (adj < -1f) adj = -1f;
         if (Math.abs(adj) < 0.002f) return out;
-        if (adj > 0f) return out + adj * (1f - out);
-        return out * (1f + adj);
+        if (adj > 0f) return out + adj * ADJ_GAIN * (1f - out);
+        return out + adj * ADJ_GAIN * out;
     }
 
     /** applyAdj01 的反函数：已知调整后的输出，反推调整前的模型值 */
@@ -1227,12 +1248,13 @@ public class BrightnessHook implements IXposedHookLoadPackage {
         if (adj > 1f) adj = 1f;
         if (adj < -1f) adj = -1f;
         if (Math.abs(adj) < 0.002f) return out;
+        float a = adj * ADJ_GAIN;
         if (adj > 0f) {
-            float d = 1f - adj;
+            float d = 1f - a;
             if (d < 1e-4f) return out;
-            return (out - adj) / d;
+            return (out - a) / d;
         }
-        return out / (1f + adj);
+        return out / (1f + a);
     }
 
     /** 当前亮度档位（0~255），拿不到返回 -1。
