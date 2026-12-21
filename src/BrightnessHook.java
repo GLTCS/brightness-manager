@@ -190,20 +190,13 @@ public class BrightnessHook implements IXposedHookLoadPackage {
                                 maybeReload();
                                 ensureLearnLoaded();
                                 if (LEARN_ON) {
-                                    Object r0 = param.getResult();
-                                    if (!(r0 instanceof Float)) return;
-                                    float v0 = (Float) r0;
-                                    if (Float.isNaN(v0)) return;
-                                    float lux0 = readLux(param.thisObject);
-                                    if (lux0 < 0f) return;
-                                    lastLuxLogged = lux0;
-                                    float lo0 = learnOut255(lux0) / 255f;
-                                    if (lo0 < 0f) lo0 = 0f;
-                                    if (lo0 > 1f) lo0 = 1f;
-                                    lastOut255 = lo0 * 255f;
-                                    param.setResult(lo0);
-                                    writeHit(lux0, v0, lo0);
-                                    return;   // 学习模式独立：不走其他模式/规则
+                                    // 学习模式：不控亮度（系统原生自动亮度在跑），只观察记录。
+                                    // 手动拉系统亮度条 → 系统自己处理 adj，不会被我们覆盖回去。
+                                    try {
+                                        float lux0 = readLux(param.thisObject);
+                                        if (lux0 >= 0f) lastLuxLogged = lux0;
+                                    } catch (Throwable ignored) {}
+                                    return;
                                 }
                                 if (!ENABLED || !HAS_CURVE) return;
                                 // 规则层可能要求暂停模块或交还原生亮度，这两种都不覆盖系统值
@@ -343,8 +336,10 @@ public class BrightnessHook implements IXposedHookLoadPackage {
                 String[] p = line.trim().split(",");
                 if (p.length < 4) continue;
                 try {
+                    float t0 = Float.parseFloat(p[0]);
+                    if (t0 > 1e11f) t0 = t0 / 1000f;   // 老格式是毫秒，统一成秒
                     LEARN_SAMPLES.add(new float[]{
-                            Float.parseFloat(p[0]), Float.parseFloat(p[1]),
+                            t0, Float.parseFloat(p[1]),
                             Float.parseFloat(p[2]), Float.parseFloat(p[3])});
                 } catch (Throwable ignored) {}
             }
@@ -360,17 +355,24 @@ public class BrightnessHook implements IXposedHookLoadPackage {
 
     /** 保存曲线在当前 lux 处的亮度值（0~255） */
     private static float savedCurve255(float lux) {
-        if (ABS) return evalCurve(lux);
-        float base = sysBaseBrightness(lux);
-        if (base < 0f) return evalCurve(lux);
-        float dv = HAS_DELTA ? evalDelta(lux) : DELTA_VALUE;
-        return base * 255f + dv;
+        float v;
+        if (ABS) {
+            v = evalCurve(lux);
+        } else {
+            float base = sysBaseBrightness(lux);
+            if (base < 0f) { v = evalCurve(lux); }
+            else {
+                float dv = HAS_DELTA ? evalDelta(lux) : DELTA_VALUE;
+                v = base * 255f + dv;
+            }
+        }
+        return clamp0255(v);
     }
 
     /** 学习到的偏移：按 lux 接近程度 + 时间衰减加权平均；无样本返回 NaN */
     private static float learnDelta(float lux) {
         if (LEARN_SAMPLES.isEmpty() || lux <= 0f) return Float.NaN;
-        long now = System.currentTimeMillis();
+        double nowSec = System.currentTimeMillis() / 1000.0;
         double sw = 0, sd = 0;
         float lg = (float) Math.log10(Math.max(0.1f, lux));
         for (int i = 0; i < LEARN_SAMPLES.size(); i++) {
@@ -379,13 +381,16 @@ public class BrightnessHook implements IXposedHookLoadPackage {
             if (sLux <= 0f) continue;
             float d = Math.abs((float) Math.log10(sLux) - lg);
             if (d > 0.7f) continue;
-            double ageDays = (now - (long) smp[0]) / 86400000.0;
+            double ageDays = Math.max(0.0, (nowSec - smp[0]) / 86400.0);
             double w = Math.exp(-d * 2.0) * Math.exp(-ageDays / 14.0);
             sw += w;
             sd += w * (sTgt - sBase);
         }
         if (sw <= 1e-6) return Float.NaN;
-        return (float) (sd / sw);
+        float d = (float) (sd / sw);
+        if (d > 120f) d = 120f;
+        if (d < -120f) d = -120f;
+        return d;
     }
 
     /** 学习模式输出（0~255）：保存曲线 + 学到的偏移；拖动中先用 adj 预览，稳定后转为样本偏移 */
@@ -417,21 +422,21 @@ public class BrightnessHook implements IXposedHookLoadPackage {
 
     private static volatile long learnAppAliveTs = 0L;
 
-    /** 学习模式：观察用户手动调整。
-     * 自动亮度模式下拖系统滑块改的是 screen_auto_brightness_adj（screen_brightness 只是结果），
-     * 所以以 adj 变化为手动信号：稳定 4 秒后记一条样本 (ts, lux, 保存曲线值, 用户最终亮度)。
+    /**
+     * 学习模式：观察用户手动调整（模块不控亮度，系统原生自动亮度在跑）。
+     * 用户拖系统滑块时系统写 screen_auto_brightness_adj；等 adj 稳定 4 秒后记一条样本：
+     *   (ts, lux, 保存曲线值, 用户最终亮度=当前 screen_brightness)
      */
     private static void learnTick() {
         try {
             if (!LEARN_ON) {
                 learnPendTgt = -1f; learnLastSb = -1f;
                 learnPendAdj = Float.NaN; learnAdjInit = false;
-                learnPreview255 = -1f; learnPendChanged = false;
+                learnPendChanged = false;
                 return;
             }
             if (LEARN_PAUSED) {
-                // 暂停采样：保持当前学习输出，清掉拖动预览
-                learnPendAdj = Float.NaN; learnPendChanged = false; learnPreview255 = -1f;
+                learnPendAdj = Float.NaN; learnPendChanged = false;
                 learnPendTgt = -1f; learnAdjInit = false;
                 return;
             }
@@ -456,17 +461,6 @@ public class BrightnessHook implements IXposedHookLoadPackage {
                 learnPendAdj = adj;
                 learnPendAdjSince = now;
                 learnPendChanged = true;
-                // 即时预览：以当前模型值为底，把 adj 当增量叠加（拖动中就能看到变化）
-                Object abcP = pickActive();
-                float luxP = abcP != null ? readLux(abcP) : -1f;
-                if (luxP > 0f) {
-                    float m = savedCurve255(luxP);
-                    float dd = learnDelta(luxP);
-                    if (!Float.isNaN(dd)) m += dd;
-                    float pv = applyAdj01(clamp01(m / 255f), adj) * 255f;
-                    learnPreview255 = clamp0255(pv);
-                }
-                triggerRecompute();
                 return;
             }
             if (!learnPendChanged) return;
@@ -479,24 +473,18 @@ public class BrightnessHook implements IXposedHookLoadPackage {
             float lux = abc != null ? readLux(abc) : -1f;
             if (lux < 0f) lux = lastLuxLogged;
             if (lux <= 0f) { learnPendAdj = Float.NaN; return; }
+            float sb = currentBrightness();
+            if (sb < 0f) { learnPendAdj = Float.NaN; return; }
             float base = savedCurve255(lux);
-            // 用户最终亮度 = 我们模型值经 adj 叠加后的结果（反推 adj 前的目标）
-            float model = savedCurve255(lux);
-            float d = learnDelta(lux);
-            if (!Float.isNaN(d)) model += d;
-            if (model < 0f) model = 0f;
-            if (model > 255f) model = 255f;
-            float tgt = applyAdj01(model / 255f, adj) * 255f;
+            float tgt = clamp0255(sb);
             lastLearnWrite = now;
             learnPendAdj = Float.NaN;
             learnPendChanged = false;
-            learnPreview255 = -1f;
-            float[] smp = new float[]{now, lux, base, tgt};
+            float[] smp = new float[]{now / 1000f, lux, base, tgt};
             LEARN_SAMPLES.add(smp);
             if (LEARN_SAMPLES.size() > 500) LEARN_SAMPLES.remove(0);
             appendLearnSample(now, lux, base, tgt);
             dbg("learn sample lux=" + lux + " base=" + base + " tgt=" + tgt + " adj=" + adj);
-            triggerRecompute();
         } catch (Throwable ignored) {}
     }
 
@@ -1013,19 +1001,11 @@ public class BrightnessHook implements IXposedHookLoadPackage {
         if (abc == null) { dbg("recompute: abc=null"); return; }
         ensureLearnLoaded();
         if (LEARN_ON) {
+            // 学习模式不控亮度：不写 mScreenAutoBrightness、不调 updateBrightness
             try {
                 float luxL = readLux(abc);
-                if (luxL < 0f) return;
-                lastLuxLogged = luxL;
-                float outL = learnOut255(luxL) / 255f;
-                if (outL < 0f) outL = 0f;
-                if (outL > 1f) outL = 1f;
-                lastOut255 = outL * 255f;
-                XposedHelpers.setFloatField(abc, "mScreenAutoBrightness", outL);
-                Object cbL = XposedHelpers.getObjectField(abc, "mCallbacks");
-                if (cbL != null) XposedHelpers.callMethod(cbL, "updateBrightness");
-                dbg("learn force set " + outL + " lux=" + luxL);
-            } catch (Throwable t) { dbg("learn force fail " + t); }
+                if (luxL >= 0f) lastLuxLogged = luxL;
+            } catch (Throwable ignored) {}
             return;
         }
         // 规则里可能把模块暂停，或者把亮度交还原生。这两种都不再写字段
