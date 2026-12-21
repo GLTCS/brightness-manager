@@ -992,6 +992,11 @@ public class BrightnessHook implements IXposedHookLoadPackage {
         } catch (Throwable t) { return Float.NaN; }
     }
 
+    // ---- 防振荡冷却（9.12s）：force set 后 2 秒内，若 lux/adj 没变就不再覆盖。
+    // 根因：每秒 watcher 反复 force set，与系统侧 adj 叠加互相打架，亮度来回跳。
+    private static volatile long lastForceSetTs = 0L;
+    private static volatile float lastForceLux = -1f, lastForceAdj = 0f;
+
     private static void triggerRecompute() {
         Object abc = pickActive();
         if (abc == null) { dbg("recompute: abc=null"); return; }
@@ -1049,8 +1054,20 @@ public class BrightnessHook implements IXposedHookLoadPackage {
                             + " fixed=" + AR.fixed + " offset=" + AR.offset);
                     out = shaped / 255f;
                 }
-                out = applyAdj01(out, readAdj());
+                float adjNow = readAdj();
+                long nowFs = System.currentTimeMillis();
+                // 冷却：刚写过且 lux/adj 均未变 → 跳过本轮覆盖，让系统稳定
+                if (nowFs - lastForceSetTs < 2000L
+                        && Math.abs(adjNow - lastForceAdj) < 0.002f
+                        && Math.abs(lux - lastForceLux) < 0.5f) {
+                    dbg("force set skipped (cooldown) lux=" + lux + " adj=" + adjNow);
+                    return;
+                }
+                out = applyAdj01(out, adjNow);
                 XposedHelpers.setFloatField(abc, "mScreenAutoBrightness", out);
+                lastForceSetTs = nowFs;
+                lastForceLux = lux;
+                lastForceAdj = adjNow;
                 dbg("force set mScreenAutoBrightness=" + out);
                 Object cb = XposedHelpers.getObjectField(abc, "mCallbacks");
                 if (cb != null) {
