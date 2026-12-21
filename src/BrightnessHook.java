@@ -453,6 +453,13 @@ public class BrightnessHook implements IXposedHookLoadPackage {
                     }
                 } else learnAppMiss = 0;
             }
+            // 只在系统自动亮度开启时学习：关掉自动亮度时不做任何记录/干预
+            int bm = readBrightnessMode();
+            if (bm != 1) {
+                learnPendAdj = Float.NaN; learnPendChanged = false;
+                learnAdjInit = false; learnPendTgt = -1f;
+                return;
+            }
             float adj = readAdj();
             if (!learnAdjInit) { learnAdjInit = true; learnLastAdj = adj; learnPendAdj = adj; return; }
             long now = System.currentTimeMillis();
@@ -1188,6 +1195,22 @@ public class BrightnessHook implements IXposedHookLoadPackage {
         } catch (Throwable t) {
             return null;
         }
+    }
+
+    /** 读系统亮度模式：1=自动，0=手动；失败返回 -1（未知） */
+    private static int readBrightnessMode() {
+        try {
+            Object at = XposedHelpers.callStaticMethod(
+                    XposedHelpers.findClass("android.app.ActivityThread", null),
+                    "currentActivityThread");
+            Object ctx = XposedHelpers.callMethod(at, "getSystemContext");
+            Object cr = XposedHelpers.callMethod(ctx, "getContentResolver");
+            Object v = XposedHelpers.callStaticMethod(
+                    XposedHelpers.findClass("android.provider.Settings$System", null),
+                    "getIntForUser", cr, "screen_brightness_mode", 0, -2);
+            if (v instanceof Integer) return (Integer) v;
+        } catch (Throwable ignored) {}
+        return -1;
     }
 
     /** 读系统「自动亮度调整量」screen_auto_brightness_adj（-1..1，滑块写的值）；失败返回 0 */
