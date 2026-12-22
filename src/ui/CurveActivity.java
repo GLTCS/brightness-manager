@@ -1451,7 +1451,7 @@ public class CurveActivity extends Activity implements CurveView.Listener, Senso
                             if (mainMode == MODE_CURVE || mainMode == MODE_DELTA) {
                                 mainMode = toDelta ? MODE_DELTA : MODE_CURVE;
                             }
-                            refreshModeText();
+refreshModeText();
                             float[][] ap = parsePts(absPts);
                             float[][] dp = parsePts(dlPts);
                             if (ap != null) { absX = ap[0]; absY = ap[1]; }
@@ -1809,6 +1809,7 @@ public class CurveActivity extends Activity implements CurveView.Listener, Senso
         if (cv == null) return;
         int old = mainMode;
         mainMode = m;
+        try { getPreferences(MODE_PRIVATE).edit().putInt("main_mode", m).commit(); } catch (Throwable ignored) {}
         if (old == MODE_AUTO && m != MODE_AUTO) {
             if (autoPanel != null) autoPanel.setVisibility(View.GONE);
             if (autoScroll != null) autoScroll.setVisibility(View.GONE);
@@ -4244,6 +4245,8 @@ public class CurveActivity extends Activity implements CurveView.Listener, Senso
 
     public void onAccuracyChanged(Sensor s, int a) {}
 
+    private boolean modeRestored = false;
+
     @Override
     protected void onResume() {
         super.onResume();
@@ -4253,6 +4256,14 @@ public class CurveActivity extends Activity implements CurveView.Listener, Senso
         reloadSamples();
         ui.removeCallbacks(refreshTick);
         ui.postDelayed(refreshTick, 3000L);
+        // 只在进入界面时恢复一次上次的主模式（onResume 每次回前台都会跑）
+        if (!modeRestored) {
+            modeRestored = true;
+            try {
+                int savedMode = getPreferences(MODE_PRIVATE).getInt("main_mode", MODE_CURVE);
+                if (savedMode >= 0 && savedMode <= 3 && savedMode != mainMode) setMainMode(savedMode);
+            } catch (Throwable ignored) {}
+        }
         checkRootAsync();
     }
 
