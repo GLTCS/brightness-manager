@@ -1520,7 +1520,6 @@ refreshModeText();
     /** 规则内存副本：进自动页时从磁盘读一次，编辑都改它 */
     private java.util.List<Rule> autoRules = null;
     /** 自动页卡片容器，重绘时只换它的子 View */
-    private LinearLayout autoListHost = null;
 
     private String modeName(int m) {
         if (m == MODE_DELTA) return "偏移模式";
@@ -2796,10 +2795,10 @@ refreshModeText();
         sv.setLayoutParams(new LinearLayout.LayoutParams(
                 android.view.ViewGroup.LayoutParams.MATCH_PARENT,
                 (int) (getResources().getDisplayMetrics().heightPixels * 0.62f)));
-        final LinearLayout boxCommon = newBox();
-        final LinearLayout boxApi = newBox();
-        final LinearLayout boxSample = newBox();
-        final LinearLayout boxAbout = newBox();
+        final LinearLayout boxCommon = settingsTabCommon();
+        final LinearLayout boxApi = settingsTabApi();
+        final LinearLayout boxSample = settingsTabSample();
+        final LinearLayout boxAbout = settingsTabAbout();
 
         final Button[] tabBtns = new Button[4];
         final LinearLayout[] tabBoxes = new LinearLayout[]{boxCommon, boxApi, boxSample, boxAbout};
@@ -2837,7 +2836,16 @@ refreshModeText();
         boxApi.setVisibility(View.GONE);
         boxAbout.setVisibility(View.GONE);
 
-        LinearLayout box = boxCommon;   // 以下原有代码全部写进「常用」
+        new AlertDialog.Builder(this)
+                .setTitle("设置")
+                .setView(page)
+                .setPositiveButton("关闭", null)
+                .show();
+    }
+
+    /** 设置页 Tab：常用 */
+    private LinearLayout settingsTabCommon() {
+        LinearLayout box = newBox();
 
         box.addView(section("设备"));
         box.addView(kv("型号", marketModel() + "  (" + Build.MODEL + ")"));
@@ -2880,8 +2888,12 @@ refreshModeText();
                 effective ? 0xFF66BB6A : C_RED));
         if (!effective) box.addView(kvSmall("原因：" + why.toString()));
         box.addView(kvSmall("root 管写入配置，LSPosed 管改写亮度，两者必须都开才生效"));
+        return box;
+    }
 
-        box = boxApi;
+    /** 设置页 Tab：接口 */
+    private LinearLayout settingsTabApi() {
+        LinearLayout box = newBox();
         box.addView(section("外部接口"));
         box.addView(kvSmall("让其它 App 读写本软件的曲线（默认关闭，开启后才存在）"));
         final TextView tvApiState = new TextView(this);
@@ -3033,8 +3045,12 @@ refreshModeText();
         box.addView(kvSmall("brightcurve_draft.conf · 草稿（App 私有目录）"));
         box.addView(kvSmall("brightness.conf · 全局生效配置（/data/system，hook 读这份）"));
         box.addView(kvSmall("system_snapshot.conf · 系统曲线快照（首启自动写入，hook 拿到真机曲线后自动升级）"));
+        return box;
+    }
 
-        box = boxCommon;
+    /** 设置页 Tab：采样 */
+    private LinearLayout settingsTabSample() {
+        LinearLayout box = newBox();
         box.addView(section("量程"));
         // 量程模式：自动 / 全量程（手动态点一下回自动）
         final String[] zmName = new String[]{"自动", "全量程", "手动"};
@@ -3101,7 +3117,6 @@ refreshModeText();
         box.addView(segRow);
         box.addView(tvSegDesc);
 
-        box = boxSample;
         box.addView(section("后台采样"));
         final String[] smName = new String[]{"关闭", "跟随软件", "始终在后台"};
         final String[] smDesc = new String[]{
@@ -3165,8 +3180,12 @@ refreshModeText();
         box.addView(sampRow);
         box.addView(kvSmall("采样用于统计环境光分布，决定「自动量程」的默认范围"));
         box.addView(kvSmall("清空后无法恢复，将同时重置光照分布柱状图"));
+        return box;
+    }
 
-        box = boxCommon;
+    /** 设置页 Tab：说明 */
+    private LinearLayout settingsTabAbout() {
+        LinearLayout box = newBox();
         box.addView(section("界面"));
         final Button bTip = pill(floatTip ? "浮空提示：开" : "浮空提示：关", floatTip, null);
         stylePill(bTip, floatTip, floatTip ? "浮空提示：开" : "浮空提示：关");
@@ -3184,7 +3203,6 @@ refreshModeText();
         box.addView(tipRow);
         box.addView(kvSmall("关闭后不再弹浮动提示，下方信息区仍会显示"));
 
-        box = boxAbout;
         box.addView(section("更新"));
         final String ver = verName();
         box.addView(kv("当前版本", ver));
@@ -3229,11 +3247,7 @@ refreshModeText();
         box.addView(kvSmall("黄柱：光照分布，越高越深＝采到越多"));
         box.addView(kvSmall("右下角 > / < ：切换聚焦范围"));
 
-        new AlertDialog.Builder(this)
-                .setTitle("设置")
-                .setView(page)
-                .setPositiveButton("关闭", null)
-                .show();
+        return box;
     }
 
     /** 设置页每个 Tab 的内容容器 */

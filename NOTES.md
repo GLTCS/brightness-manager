@@ -34,6 +34,7 @@
 - [x] 2026-12-22 9.12r（v119，md5 69a15acb）：修「其他模式点不动编辑点」——自动模式的 ScrollView 离开时只隐藏了内层 autoPanel，透明的 ScrollView 还盖在图表上吃掉所有触摸；改为保存 autoScroll 引用、整层隐藏/显示。修「学习模式无散点」——删掉「App 进程消失 15 秒自动关学习」（用户切出去拖亮度条正是要记录的时刻，App 被回收不该停学）；另给 lux 平均线加 60 秒缓存（不再每 2.5 秒读 6.6MB samples.csv）。副屏实测：模式循环、拖点、学习图两条平均线均正常。
 - [x] 2026-12-22 9.12s（v120，md5 9ebd84a2）：修「拖完亮度条被 hook 每秒拉回」——watcher 每秒 force set 与系统 adj 叠加互相打架形成振荡（dbg：mScreenAuto 0.52→0.63→0.76→0.05 反复）。加防振荡冷却：force set 后 2 秒内 lux/adj 均未变则跳过覆盖；用户拖滑块（adj 变）或环境光变仍即时生效。用户重启 system_server 后生效，待验证。
 - [x] 2026-12-22 9.12t（v121，md5 fa2ef8c5）：主模式持久化——setMainMode 时写 Preferences("main_mode")，进界面（首次 onResume，加 modeRestored 标志防重复恢复）时读回并 setMainMode(saved)。采样现状回答：App 内曲线实时显示用 SENSOR_DELAY_NORMAL（界面级），samples.csv 落盘由 SampleService 用 SENSOR_DELAY_UI + 去抖（lux 变化<±3% 且亮度没变不记，最小间隔 400ms，实际记录多为事件驱动而非固定周期）；学习模式不用拉长采样周期——学习样本走 hook 侧 learnTick（adj 稳定 4s + 8s 限频），与 samples.csv 无关；默认"跟随软件"合理，不必改。
+- [x] 2026-12-22 9.12u（v122，md5 e7074843）：纯重构——showSettings（原 460 行）拆成 settingsTabCommon/Api/Sample/About 四个方法（每个 Tab 一个，section 归属核对过：常用=设备+运行状态、接口=外部接口+数据文件、采样=量程+刻度+后台采样、说明=界面+更新+关于+操作说明+曲线）；删死字段 autoListHost。行为零变化。剩余技术债：跨文件重名小工具（clamp/dp/fmt/runRoot 等 16 处）未抽 Utils，改动面大收益低，暂不做。
 - [ ] 待办：9.12 发 GitHub Release + latest.json；多机型 JSON 收录扩充；备份更新（留最新两份）。
 - [x] 2026-12-20 9.12：多机适配完成。C1=配置文件 chown system:system（App 写入自动修属主）+ hook 切方案后回写 brightness.conf（切方案持久化，重启不丢，真机验证「切方案 slot=2 回写=true」）。C2=DeviceProfile 本机档案（传感器量程/原厂曲线/机型自采，拒绝采集退出；社区库只补 notes，本机读不到曲线时偏移功能报错关闭）；设置页档案卡（查看/复制/上报 Issue/AI 指导复制）。加固=hook 候选类名列表扩 4 个+未命中 dump 实存类名。真机验证：fixed 全链路（加工 138.8→150 下发生效）+ slot 切方案全链路 + 持久化。APK md5 acc9c81b v104。
 - [x] 2026-12-20 9.12d（v105，md5 1ef70201）：修 App 启动即崩——lambda 在 dx 1.16 下无脱糖（NoSuchMethodError LambdaMetafactory），9 处 lambda 全改匿名内部类，dex 验证 metafactory=0，App 正常启动、无新 crash。**打包铁律：编译后 dex 必须 grep metafactory 确认为 0**。
@@ -48,6 +49,7 @@
 - [x] 2026-12-22 9.12r（v119，md5 69a15acb）：修「其他模式点不动编辑点」——自动模式的 ScrollView 离开时只隐藏了内层 autoPanel，透明的 ScrollView 还盖在图表上吃掉所有触摸；改为保存 autoScroll 引用、整层隐藏/显示。修「学习模式无散点」——删掉「App 进程消失 15 秒自动关学习」（用户切出去拖亮度条正是要记录的时刻，App 被回收不该停学）；另给 lux 平均线加 60 秒缓存（不再每 2.5 秒读 6.6MB samples.csv）。副屏实测：模式循环、拖点、学习图两条平均线均正常。
 - [x] 2026-12-22 9.12s（v120，md5 9ebd84a2）：修「拖完亮度条被 hook 每秒拉回」——watcher 每秒 force set 与系统 adj 叠加互相打架形成振荡（dbg：mScreenAuto 0.52→0.63→0.76→0.05 反复）。加防振荡冷却：force set 后 2 秒内 lux/adj 均未变则跳过覆盖；用户拖滑块（adj 变）或环境光变仍即时生效。用户重启 system_server 后生效，待验证。
 - [x] 2026-12-22 9.12t（v121，md5 fa2ef8c5）：主模式持久化——setMainMode 时写 Preferences("main_mode")，进界面（首次 onResume，加 modeRestored 标志防重复恢复）时读回并 setMainMode(saved)。采样现状回答：App 内曲线实时显示用 SENSOR_DELAY_NORMAL（界面级），samples.csv 落盘由 SampleService 用 SENSOR_DELAY_UI + 去抖（lux 变化<±3% 且亮度没变不记，最小间隔 400ms，实际记录多为事件驱动而非固定周期）；学习模式不用拉长采样周期——学习样本走 hook 侧 learnTick（adj 稳定 4s + 8s 限频），与 samples.csv 无关；默认"跟随软件"合理，不必改。
+- [x] 2026-12-22 9.12u（v122，md5 e7074843）：纯重构——showSettings（原 460 行）拆成 settingsTabCommon/Api/Sample/About 四个方法（每个 Tab 一个，section 归属核对过：常用=设备+运行状态、接口=外部接口+数据文件、采样=量程+刻度+后台采样、说明=界面+更新+关于+操作说明+曲线）；删死字段 autoListHost。行为零变化。剩余技术债：跨文件重名小工具（clamp/dp/fmt/runRoot 等 16 处）未抽 Utils，改动面大收益低，暂不做。
 - [ ] 待办：9.12 发 GitHub Release + latest.json；多机型 JSON 收录扩充；备份更新（留最新两份）。
 
 ## 关键决定（续）
