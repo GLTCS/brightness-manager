@@ -265,8 +265,12 @@ public class CurveActivity extends Activity implements CurveView.Listener, Senso
         btnLearnPause = pill("暂停学习", false, new View.OnClickListener() {
             public void onClick(View v) { toggleLearnPause(); }
         });
+        Button bApply = pill("生成曲线", false, new View.OnClickListener() {
+            public void onClick(View v) { applyLearnCurveToEditor(); }
+        });
         addPill(lb, bInit, 1f);
         addPill(lb, btnLearnPause, 1f);
+        addPill(lb, bApply, 1f);
         learnBar = lb;
         root.addView(lb);
 
@@ -1789,6 +1793,67 @@ refreshModeText();
             cy2[i] = Math.max(0f, Math.min(255f, v));
         }
         cv.setLearnCurve(cx2, cy2);
+    }
+
+    /**
+     * 学习模式闭环：把学习图右下角的橙色「学习曲线」写成当前模式的编辑曲线。
+     * 曲线模式=直接写绝对值；偏移模式=写偏移量（学习曲线-基底）。
+     * 写完留在编辑器里（未保存），用户可再手调后点「保存应用」。
+     */
+    private void applyLearnCurveToEditor() {
+        try {
+            float lm = cv.getLuxMax() > 0 ? cv.getLuxMax() : 4095.9f;
+            int N = 12;
+            float[] xs = new float[N], ys = new float[N];
+            long now = System.currentTimeMillis();
+            float[][] pts = new float[LEARN_CACHE_N][];
+            int n = collectLearnPts(pts);
+            if (n <= 0) { toast("还没有学习样本"); return; }
+            for (int i = 0; i < N; i++) {
+                float lx = (float) Math.pow(10, (Math.log10(lm)) * i / (N - 1));
+                xs[i] = lx;
+                double sw = 0, sd = 0;
+                float lg = (float) Math.log10(Math.max(0.1f, lx));
+                for (int j = 0; j < n; j++) {
+                    float sLux = pts[j][1];
+                    if (sLux <= 0f) continue;
+                    float d = Math.abs((float) Math.log10(sLux) - lg);
+                    if (d > 0.7f) continue;
+                    double ageDays = (now - (long) pts[j][0]) / 86400000.0;
+                    double w = Math.exp(-d * 2.0) * Math.exp(-ageDays / 14.0);
+                    sw += w;
+                    sd += w * (pts[j][3] - pts[j][2]);
+                }
+                float base = savedBaseAt(lx);
+                float v = sw > 1e-6 ? base + (float) (sd / sw) : base;
+                ys[i] = Math.max(0f, Math.min(255f, v));
+            }
+            // 写进编辑器（按当前模式）：setPoints 存的 ys 在 delta 模式下是偏移量
+            boolean delta = cv.isDelta();
+            float[] ex = new float[N], ey = new float[N];
+            for (int i = 0; i < N; i++) {
+                ex[i] = xs[i];
+                ey[i] = delta ? (ys[i] - savedBaseAt(xs[i])) : ys[i];
+            }
+            cv.setPoints(ex, ey);
+            toast("已按学习结果生成编辑曲线，确认后点「保存应用」");
+            setMainMode(delta ? MODE_DELTA : MODE_CURVE);
+        } catch (Throwable t) { toast("生成失败: " + t); }
+    }
+
+    /** 收集学习样本到 pts，返回条数（LEARN_CACHE 常驻内存避免重复读文件） */
+    private int LEARN_CACHE_N = 512;
+    private float[][] learnCache = null;
+    private long learnCacheTs = 0L;
+    private int collectLearnPts(float[][] out) {
+        if (learnCache == null || System.currentTimeMillis() - learnCacheTs > 5000L) {
+            String text = runRoot("cat " + LEARN_CSV + " 2>/dev/null");
+            learnCache = parseLearnCsv(text);
+            learnCacheTs = System.currentTimeMillis();
+        }
+        int n = Math.min(learnCache.length, out.length);
+        for (int i = 0; i < n; i++) out[i] = learnCache[i];
+        return n;
     }
 
     /** 保存曲线在某 lux 的亮度（基底） */

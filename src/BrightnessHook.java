@@ -479,17 +479,19 @@ public class BrightnessHook implements IXposedHookLoadPackage {
             float[] smp = new float[]{now / 1000f, lux, base, tgt};
             LEARN_SAMPLES.add(smp);
             if (LEARN_SAMPLES.size() > 500) LEARN_SAMPLES.remove(0);
-            appendLearnSample(now, lux, base, tgt);
-            dbg("learn sample lux=" + lux + " base=" + base + " tgt=" + tgt + " adj=" + adj);
+            String pkg = AutoRuntime.FG_PKG == null ? "" : AutoRuntime.FG_PKG;
+            appendLearnSample(now, lux, base, tgt, pkg);
+            dbg("learn sample lux=" + lux + " base=" + base + " tgt=" + tgt + " adj=" + adj + " app=" + pkg);
         } catch (Throwable ignored) {}
     }
 
     private static volatile float lastLuxLogged = -1f;
 
-    private static void appendLearnSample(long ts, float lux, float base, float tgt) {
+    private static void appendLearnSample(long ts, float lux, float base, float tgt, String app) {
         try {
+            if (app == null) app = "";
             java.io.FileOutputStream o = new java.io.FileOutputStream(LEARN_CSV, true);
-            o.write((ts + "," + fmtNum(lux) + "," + fmtNum(base) + "," + fmtNum(tgt) + "\n").getBytes("UTF-8"));
+            o.write((ts + "," + fmtNum(lux) + "," + fmtNum(base) + "," + fmtNum(tgt) + "," + app + "\n").getBytes("UTF-8"));
             o.getFD().sync();
             o.close();
             try { Runtime.getRuntime().exec(new String[]{"chmod", "644", LEARN_CSV}).waitFor(); } catch (Throwable ignored) {}
@@ -953,26 +955,63 @@ public class BrightnessHook implements IXposedHookLoadPackage {
      * 关键：updateAutoBrightness(boolean, boolean) 的第二个参数是 forced，
      * 传 false 时会被滞后阈值拦截（实测改了配置也不生效），必须传 true。
      */
+    private static long dbgSizeTs = 0L;
+    private static boolean dbgAppendOk = true;   // append 失败过的 ROM 退回覆写模式
+
     private static void dbg(String msg) {
         try {
-            // 2026-12-20：append 模式在部分 ROM 的 SELinux 策略下对 system_server 静默失败
-            // （心跳/覆写可写、追加被拒），改为「读全文+覆写」，顺便做 200KB 截断。
+            // 9.12v：原来每行都整读 200KB+覆写+fsync，I/O 浪费。
+            // 改为平时纯 append；每 30 秒查一次大小，超 180KB 才整文件截断。
+            // 2026-12-20 发现部分 ROM SELinux 对 system_server append 静默失败，
+            // append 写完复读不到该行时自动退回旧覆写模式（dbgAppendOk=false）。
             String path = "/data/system/brightness_dbg.txt";
-            String old = "";
-            try {
-                java.io.FileInputStream in = new java.io.FileInputStream(path);
-                byte[] b = new byte[200000];
-                int n = in.read(b);
-                in.close();
-                if (n > 0) old = new String(b, 0, n, "UTF-8");
-            } catch (Throwable ignored) {}
             String line = System.currentTimeMillis() + " " + msg + "\n";
-            if (old.length() > 180000) old = old.substring(old.length() - 100000);
-            java.io.FileOutputStream o = new java.io.FileOutputStream(path, false);
-            o.write((old + line).getBytes("UTF-8"));
-            o.getFD().sync();
-            o.close();
-            try { Runtime.getRuntime().exec(new String[]{"chmod", "644", path}).waitFor(); } catch (Throwable ignored) {}
+            boolean ok = false;
+            if (dbgAppendOk) {
+                try {
+                    java.io.FileOutputStream o = new java.io.FileOutputStream(path, true);
+                    o.write(line.getBytes("UTF-8"));
+                    o.close();   // append 模式不 fsync（丢一行日志无妨）
+                    ok = true;
+                } catch (Throwable t) { dbgAppendOk = false; }
+            }
+            if (!ok) {
+                String old = "";
+                try {
+                    java.io.FileInputStream in = new java.io.FileInputStream(path);
+                    byte[] b = new byte[200000];
+                    int n = in.read(b);
+                    in.close();
+                    if (n > 0) old = new String(b, 0, n, "UTF-8");
+                } catch (Throwable ignored) {}
+                if (old.length() > 180000) old = old.substring(old.length() - 100000);
+                java.io.FileOutputStream o = new java.io.FileOutputStream(path, false);
+                o.write((old + line).getBytes("UTF-8"));
+                o.getFD().sync();
+                o.close();
+            }
+            long now = System.currentTimeMillis();
+            if (now - dbgSizeTs > 30000L) {
+                dbgSizeTs = now;
+                try {
+                    java.io.File f = new java.io.File(path);
+                    if (f.length() > 180000L) {
+                        String old = "";
+                        try {
+                            java.io.FileInputStream in = new java.io.FileInputStream(path);
+                            byte[] b = new byte[200000];
+                            int n = in.read(b);
+                            in.close();
+                            if (n > 0) old = new String(b, 0, n, "UTF-8");
+                        } catch (Throwable ignored) {}
+                        if (old.length() > 100000) old = old.substring(old.length() - 100000);
+                        java.io.FileOutputStream o = new java.io.FileOutputStream(path, false);
+                        o.write(old.getBytes("UTF-8"));
+                        o.close();
+                    }
+                } catch (Throwable ignored) {}
+                try { Runtime.getRuntime().exec(new String[]{"chmod", "644", path}).waitFor(); } catch (Throwable ignored) {}
+            }
         } catch (Throwable t) { dbgFail(t); }
     }
 
