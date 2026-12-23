@@ -615,11 +615,15 @@ public class BrightnessHook implements IXposedHookLoadPackage {
             }
             long now = System.currentTimeMillis();
             if (Math.abs(adj - learnLastAdj) > 0.002f) {
+                boolean wasPend = learnPendChanged;
                 learnLastAdj = adj;
                 learnPendAdj = adj;
                 learnPendAdjSince = now;
                 learnPendChanged = true;
-                learnDragPrevSb = learnLastSbSeen >= 0f ? learnLastSbSeen : sbNow;
+                if (!wasPend) {
+                    // 一次连续拖动只记"首次变化前"的屏幕亮度作拖前值，避免后面被中途值覆盖
+                    learnDragPrevSb = learnLastSbSeen >= 0f ? learnLastSbSeen : sbNow;
+                }
                 learnDragTs = now;
                 learnTakeoverPending = true;
                 learnLastSbSeen = sbNow;

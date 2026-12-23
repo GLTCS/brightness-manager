@@ -37,7 +37,7 @@
 - [x] 2026-12-22 9.12u（v122，md5 e7074843）：纯重构——showSettings（原 460 行）拆成 settingsTabCommon/Api/Sample/About 四个方法（每个 Tab 一个，section 归属核对过：常用=设备+运行状态、接口=外部接口+数据文件、采样=量程+刻度+后台采样、说明=界面+更新+关于+操作说明+曲线）；删死字段 autoListHost。行为零变化。剩余技术债：跨文件重名小工具（clamp/dp/fmt/runRoot 等 16 处）未抽 Utils，改动面大收益低，暂不做。
 - [x] 2026-12-22 GitHub Release v9.12u 已发（release id 492542710），APK 资产 BrightnessManager-9.12u.apk（md5 e7074843，242581 字节）已上传；remote main=e7d7bc907e 与本地一致。待办清零。 + latest.json；多机型 JSON 收录扩充；备份更新（留最新两份）。
 
-- [x] 2026-12-23 9.13（v127，md5 21383bc0）：**学习模式 v2 重做**（按 23 题 + 5 题问卷定稿）：
+- [x] 2026-12-23 9.13（v127，md5 938d29da）：**学习模式 v2 重做**（按 23 题 + 5 题问卷定稿）：
   · hook：学习模式从「只观察」改「自主动态学习 + 完全替代控亮度」——afterHookedMethod 直接 setResult 学习值、watcher 变化时 force set；拖动中 4 秒不接管、拖完满 4 秒接管；每秒仅 lux±5% 或分钟变了才重算；学习期间自动规则 tick/切方案全冻结。
   · 模型：w = K_lux(硬截断 ±0.5 十进位，高斯 σ0.5) × K_时刻(24h 环形 σ1.5h) × K_星期(7 天环形 σ1d) × K_新旧(半衰期14天) × K_app(同App×1.3) × K_类型(满意×0.5)。两条路线 = 每小时暗/亮 lux 锚线（App 从 samples.csv 算、写 /data/system/brightness_learn_route.conf），样本/查询按离哪条锚近归类，两条并行、各算各的。总权重<1 → 首启快照曲线（App 导出 /data/system/brightness_snapshot.conf）；否则输出=Σw·tgt/Σw。
   · 记录：csv 新格式 ts,lux,拖前亮度,拖后亮度,app,kind(m/s)，旧 4/5 列兼容；30 天/500 条；手动样本稳定 4s 记、8s 限一条，拖前亮度取上一轮快照；新增满意样本（30 分钟无拖动记一条，×0.5）；亮屏 + 自动亮度开才记。
