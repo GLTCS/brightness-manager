@@ -141,6 +141,26 @@ public class BrightnessHook implements IXposedHookLoadPackage {
     private static volatile int learnAppMiss = 0;
     private static volatile long learnAppCheckTs = 0L;
 
+    // ---- 学习模式 v2（9.13）：自主动态学习并控亮度 ----
+    private static final String LEARN_ROUTE = "/data/system/brightness_learn_route.conf";
+    private static final String LEARN_SNAPSHOT = "/data/system/brightness_snapshot.conf";
+    private static final String LEARN_STATE = "/data/system/brightness_learn_state.txt";
+    private static volatile long learnRouteMt = Long.MIN_VALUE;
+    private static volatile float[] ROUTE_LOW = null, ROUTE_HIGH = null;
+    private static volatile long learnSnapMt = Long.MIN_VALUE;
+    private static volatile float[] SNAP_X = null, SNAP_Y = null, SNAP_M = null;
+    private static final java.util.ArrayList<String> LEARN_APPS = new java.util.ArrayList<String>();
+    private static volatile long learnDragTs = 0L;          // 最近一次用户拖 adj 的时间
+    private static volatile boolean learnTakeoverPending = false; // 拖动结束后等待接管
+    private static volatile float learnLastSbSeen = -1f;    // 上一轮屏幕亮度（当"拖前亮度"快照）
+    private static volatile float learnDragPrevSb = -1f;    // 本次拖动的拖前亮度
+    private static volatile long learnQuietSince = 0L;      // 安静开始（可记满意样本）的时间
+    private static volatile int learnEvalMin = -1;         // 上次重算的分钟键
+    private static volatile float learnEvalLux = -1f;      // 上次重算的 lux
+    private static volatile long learnStateWrTs = 0L;
+    private static final long LEARN_SAT_MS = 30L * 60L * 1000L;
+    private static final double LEARN_HALF_LIFE_DAYS = 14.0;
+
     @Override
     public void handleLoadPackage(XC_LoadPackage.LoadPackageParam lpparam) throws Throwable {
         if (!"android".equals(lpparam.packageName)) return;
@@ -190,11 +210,14 @@ public class BrightnessHook implements IXposedHookLoadPackage {
                                 maybeReload();
                                 ensureLearnLoaded();
                                 if (LEARN_ON) {
-                                    // 学习模式：不控亮度（系统原生自动亮度在跑），只观察记录。
-                                    // 手动拉系统亮度条 → 系统自己处理 adj，不会被我们覆盖回去。
+                                    // 学习模式 v2：完全替代系统自动亮度输出（拖动保护期内不接管）
                                     try {
                                         float lux0 = readLux(param.thisObject);
                                         if (lux0 >= 0f) lastLuxLogged = lux0;
+                                        Object aobj = pickActive();
+                                        if (aobj == null) aobj = param.thisObject;
+                                        float outL = learnOutNow(aobj, System.currentTimeMillis());
+                                        if (!Float.isNaN(outL)) param.setResult(clamp01(outL / 255f));
                                     } catch (Throwable ignored) {}
                                     return;
                                 }
@@ -302,10 +325,18 @@ public class BrightnessHook implements IXposedHookLoadPackage {
                 }
                 if (on) {
                     loadLearnSamples();   // 每次开关/初始化都重读样本（文件不在则清空）
+                    ensureLearnAuxLoaded();
                     learnPreview255 = -1f;
                     learnPendChanged = false;
                     learnPendAdj = Float.NaN;
                     learnAdjInit = false;
+                    learnLastSbSeen = -1f;
+                    learnDragPrevSb = -1f;
+                    learnQuietSince = System.currentTimeMillis();
+                    learnEvalMin = -1;
+                    learnEvalLux = -1f;
+                    learnDragTs = 0L;
+                    learnTakeoverPending = false;
                 }
             }
         } catch (Throwable ignored) {}
@@ -327,27 +358,160 @@ public class BrightnessHook implements IXposedHookLoadPackage {
         }
     }
 
+    /**
+     * 新格式：ts,lux,prev,tgt,app,kind   （kind: m=手动 / s=满意样本）
+     * 旧格式：ts,lux,base,tgt[,app]      （旧样本保留参与：prev 缺失，kind=m）
+     * 样本数组：{ts(秒), lux, prev, tgt, kind(0手动/1满意)}，app 存平行列表。
+     * 只保留 30 天内、最多 500 条。
+     */
     private static void loadLearnSamples() {
         try {
             LEARN_SAMPLES.clear();
+            LEARN_APPS.clear();
             String t = readAllText(LEARN_CSV);
             if (t == null) { dbg("learn samples loaded 0 (no file)"); return; }
+            double nowSec = System.currentTimeMillis() / 1000.0;
             for (String line : t.split("\n")) {
                 String[] p = line.trim().split(",");
                 if (p.length < 4) continue;
                 try {
                     float t0 = Float.parseFloat(p[0]);
                     if (t0 > 1e11f) t0 = t0 / 1000f;   // 老格式是毫秒，统一成秒
-                    LEARN_SAMPLES.add(new float[]{
-                            t0, Float.parseFloat(p[1]),
-                            Float.parseFloat(p[2]), Float.parseFloat(p[3])});
+                    if (nowSec - t0 > 30.0 * 86400.0) continue;   // 30 天外丢弃
+                    float lux = Float.parseFloat(p[1]);
+                    if (p.length >= 6) {
+                        String k = p[5].trim();
+                        int kind = ("s".equalsIgnoreCase(k) || "sat".equalsIgnoreCase(k)) ? 1 : 0;
+                        LEARN_SAMPLES.add(new float[]{t0, lux,
+                                Float.parseFloat(p[2]), Float.parseFloat(p[3]), kind});
+                        LEARN_APPS.add(p.length > 4 ? p[4].trim() : "");
+                    } else {
+                        // 旧格式：第 3 列是保存曲线值（不用），prev 未知
+                        LEARN_SAMPLES.add(new float[]{t0, lux, -1f,
+                                Float.parseFloat(p[3]), 0});
+                        LEARN_APPS.add(p.length > 4 ? p[4].trim() : "");
+                    }
                 } catch (Throwable ignored) {}
             }
             if (LEARN_SAMPLES.size() > 500) {
-                while (LEARN_SAMPLES.size() > 500) LEARN_SAMPLES.remove(0);
+                while (LEARN_SAMPLES.size() > 500) { LEARN_SAMPLES.remove(0); LEARN_APPS.remove(0); }
             }
             dbg("learn samples loaded " + LEARN_SAMPLES.size());
         } catch (Throwable ignored) {}
+    }
+
+    private static String learnAppOf(int i) {
+        return (i >= 0 && i < LEARN_APPS.size()) ? LEARN_APPS.get(i) : "";
+    }
+
+    /** 读两条路线锚线（每小时暗/亮平均 lux，App 从 samples.csv 算好写来）和首启快照曲线 */
+    private static void ensureLearnAuxLoaded() {
+        try {
+            long m = lastMtimeOf(LEARN_ROUTE);
+            if (m != learnRouteMt) {
+                learnRouteMt = m;
+                float[] lo = new float[24], hi = new float[24];
+                for (int i = 0; i < 24; i++) { lo[i] = Float.NaN; hi[i] = Float.NaN; }
+                String t = readAllText(LEARN_ROUTE);
+                if (t != null) {
+                    for (String line : t.split("\n")) {
+                        String l = line.trim();
+                        if (l.length() == 0 || l.startsWith("#")) continue;
+                        String[] p = l.split(",");
+                        if (p.length < 3) continue;
+                        try {
+                            int h = Integer.parseInt(p[0].trim());
+                            if (h < 0 || h > 23) continue;
+                            float a = Float.parseFloat(p[1].trim());
+                            float b = Float.parseFloat(p[2].trim());
+                            if (a > 0f) lo[h] = a;
+                            if (b > 0f) hi[h] = b;
+                        } catch (Throwable ignored) {}
+                    }
+                }
+                ROUTE_LOW = lo; ROUTE_HIGH = hi;
+                dbg("learn routes loaded mt=" + m);
+            }
+            long m2 = lastMtimeOf(LEARN_SNAPSHOT);
+            if (m2 != learnSnapMt) {
+                learnSnapMt = m2;
+                float[] sx = null, sy = null;
+                String t = readAllText(LEARN_SNAPSHOT);
+                if (t != null) {
+                    for (String line : t.split("\n")) {
+                        String l = line.trim();
+                        if (!l.startsWith("points=")) continue;
+                        String[] arr = l.substring(7).split(",");
+                        java.util.ArrayList<Float> alx = new java.util.ArrayList<Float>();
+                        java.util.ArrayList<Float> aly = new java.util.ArrayList<Float>();
+                        for (int i = 0; i < arr.length; i++) {
+                            String[] kv = arr[i].split(":");
+                            if (kv.length < 2) continue;
+                            try {
+                                alx.add(Float.parseFloat(kv[0].trim()));
+                                aly.add(Float.parseFloat(kv[1].trim()));
+                            } catch (Throwable ignored) {}
+                        }
+                        int n = alx.size();
+                        if (n >= 2) {
+                            sx = new float[n]; sy = new float[n];
+                            for (int i = 0; i < n; i++) { sx[i] = alx.get(i); sy[i] = aly.get(i); }
+                        }
+                        break;
+                    }
+                }
+                if (sx != null) {
+                    SNAP_X = sx; SNAP_Y = sy; SNAP_M = pchipSlopes(sx, sy);
+                    dbg("learn snapshot loaded n=" + sx.length);
+                } else {
+                    SNAP_X = null; SNAP_Y = null; SNAP_M = null;
+                }
+            }
+        } catch (Throwable ignored) {}
+    }
+
+    private static float hourFloatOf(long ms) {
+        java.util.Calendar c = java.util.Calendar.getInstance();
+        c.setTimeInMillis(ms);
+        return c.get(java.util.Calendar.HOUR_OF_DAY)
+                + c.get(java.util.Calendar.MINUTE) / 60f
+                + c.get(java.util.Calendar.SECOND) / 3600f;
+    }
+
+    private static int dowOf(long ms) {
+        java.util.Calendar c = java.util.Calendar.getInstance();
+        c.setTimeInMillis(ms);
+        return c.get(java.util.Calendar.DAY_OF_WEEK);
+    }
+
+    /** 按该小时的两条 lux 锚线判定路线：0=暗簇 1=亮簇 -1=该小时无锚线（不分路线） */
+    private static int routeOf(float hour, float lux) {
+        float[] lo = ROUTE_LOW, hi = ROUTE_HIGH;
+        if (lo == null || hi == null || lux <= 0f) return -1;
+        int h = (int) Math.floor(hour);
+        if (h < 0) h = 0;
+        if (h > 23) h = 23;
+        float L = lo[h], H = hi[h];
+        boolean hasL = L > 0f && !Float.isNaN(L);
+        boolean hasH = H > 0f && !Float.isNaN(H);
+        if (!hasL && !hasH) return -1;
+        double lg = Math.log10(lux);
+        double dl = hasL ? Math.abs(lg - Math.log10(L)) : 1e9;
+        double dh = hasH ? Math.abs(lg - Math.log10(H)) : 1e9;
+        return dl <= dh ? 0 : 1;
+    }
+
+    /** 学习模式的兜底基线：首启快照曲线（0~255）；没有快照时退系统原生曲线 → 保存曲线 */
+    private static float snapCurve255(float lux) {
+        float v;
+        if (SNAP_X != null && SNAP_Y != null && SNAP_M != null && SNAP_X.length >= 2) {
+            v = evalCurveArr(SNAP_X, SNAP_Y, SNAP_M, lux);
+        } else if (SYS_X != null && SYS_Y != null && SYS_M != null && SYS_X.length >= 2) {
+            v = evalCurveArr(SYS_X, SYS_Y, SYS_M, lux) * 255f;
+        } else {
+            v = savedCurve255(lux);
+        }
+        return clamp0255(v);
     }
 
     private static float clamp01(float v) { return v < 0f ? 0f : (v > 1f ? 1f : v); }
@@ -369,41 +533,6 @@ public class BrightnessHook implements IXposedHookLoadPackage {
         return clamp0255(v);
     }
 
-    /** 学习到的偏移：按 lux 接近程度 + 时间衰减加权平均；无样本返回 NaN */
-    private static float learnDelta(float lux) {
-        if (LEARN_SAMPLES.isEmpty() || lux <= 0f) return Float.NaN;
-        double nowSec = System.currentTimeMillis() / 1000.0;
-        double sw = 0, sd = 0;
-        float lg = (float) Math.log10(Math.max(0.1f, lux));
-        for (int i = 0; i < LEARN_SAMPLES.size(); i++) {
-            float[] smp = LEARN_SAMPLES.get(i);
-            float sLux = smp[1], sBase = smp[2], sTgt = smp[3];
-            if (sLux <= 0f) continue;
-            float d = Math.abs((float) Math.log10(sLux) - lg);
-            if (d > 0.7f) continue;
-            double ageDays = Math.max(0.0, (nowSec - smp[0]) / 86400.0);
-            double w = Math.exp(-d * 2.0) * Math.exp(-ageDays / 14.0);
-            sw += w;
-            sd += w * (sTgt - sBase);
-        }
-        if (sw <= 1e-6) return Float.NaN;
-        float d = (float) (sd / sw);
-        if (d > 120f) d = 120f;
-        if (d < -120f) d = -120f;
-        return d;
-    }
-
-    /** 学习模式输出（0~255）：保存曲线 + 学到的偏移；拖动中先用 adj 预览，稳定后转为样本偏移 */
-    private static float learnOut255(float lux) {
-        if (learnPreview255 >= 0f) return learnPreview255;
-        float base = savedCurve255(lux);
-        float d = learnDelta(lux);
-        float v = Float.isNaN(d) ? base : base + d;
-        if (v < 0f) v = 0f;
-        if (v > 255f) v = 255f;
-        return v;
-    }
-
     /** App 进程是否存活（cmdline 匹配）。学习模式依赖 App 开关，App 被杀后应自动退出 */
     private static boolean appProcessAlive() {
         try {
@@ -422,10 +551,40 @@ public class BrightnessHook implements IXposedHookLoadPackage {
 
     private static volatile long learnAppAliveTs = 0L;
 
+    private static boolean isScreenOn() {
+        try {
+            Object at = XposedHelpers.callStaticMethod(
+                    XposedHelpers.findClass("android.app.ActivityThread", null),
+                    "currentActivityThread");
+            Object ctx = XposedHelpers.callMethod(at, "getSystemContext");
+            Object pm = XposedHelpers.callMethod(ctx, "getSystemService", "power");
+            Object r = XposedHelpers.callMethod(pm, "isInteractive");
+            if (r instanceof Boolean) return (Boolean) r;
+        } catch (Throwable ignored) {}
+        return true;
+    }
+
+    private static String fgPkg() {
+        return AutoRuntime.FG_PKG == null ? "" : AutoRuntime.FG_PKG;
+    }
+
+    /** 记一条样本：sat=false 手动 / true 满意样本 */
+    private static void recordLearnSample(long nowMs, float lux, float prev, float tgt, String app, boolean sat) {
+        if (app == null) app = "";
+        float[] smp = new float[]{nowMs / 1000f, lux, prev, tgt, sat ? 1f : 0f};
+        LEARN_SAMPLES.add(smp);
+        LEARN_APPS.add(app);
+        while (LEARN_SAMPLES.size() > 500) { LEARN_SAMPLES.remove(0); LEARN_APPS.remove(0); }
+        appendLearnSample(nowMs, lux, prev, tgt, app, sat);
+        dbg("learn sample " + (sat ? "SAT" : "MAN") + " lux=" + fmtNum(lux)
+                + " prev=" + fmtNum(prev) + " tgt=" + fmtNum(tgt) + " app=" + app);
+    }
+
     /**
-     * 学习模式：观察用户手动调整（模块不控亮度，系统原生自动亮度在跑）。
-     * 用户拖系统滑块时系统写 screen_auto_brightness_adj；等 adj 稳定 4 秒后记一条样本：
-     *   (ts, lux, 保存曲线值, 用户最终亮度=当前 screen_brightness)
+     * 学习模式 v2（9.13）采样：
+     *  - 手动样本：拖系统亮度条（adj 变）→ 稳定 4 秒 → 记 (ts,lux,拖前亮度,拖后亮度,app,m)；8 秒限一条；
+     *  - 满意样本：30 分钟无新拖动/无新样本 → 记当前亮度为满意样本（权重 ×0.5，kind=s）；
+     *  - 只在亮屏 + 自动亮度开时记录；暂停只停记录（输出由 triggerRecompute 继续按已学模型算）。
      */
     private static void learnTick() {
         try {
@@ -433,69 +592,223 @@ public class BrightnessHook implements IXposedHookLoadPackage {
                 learnPendTgt = -1f; learnLastSb = -1f;
                 learnPendAdj = Float.NaN; learnAdjInit = false;
                 learnPendChanged = false;
+                learnLastSbSeen = -1f;
+                learnQuietSince = 0L;
                 return;
             }
-            if (LEARN_PAUSED) {
-                learnPendAdj = Float.NaN; learnPendChanged = false;
-                learnPendTgt = -1f; learnAdjInit = false;
-                return;
-            }
-            // 注意：不再因为 App 进程消失就自动关学习。
-            // 用户切出去拖系统亮度条时 App 常被系统回收，那正是需要记录的时刻。
-            // 只在系统自动亮度开启时学习：关掉自动亮度时不做任何记录/干预
             int bm = readBrightnessMode();
             if (bm != 1) {
                 learnPendAdj = Float.NaN; learnPendChanged = false;
                 learnAdjInit = false; learnPendTgt = -1f;
+                learnLastSbSeen = -1f;
+                learnQuietSince = 0L;
                 return;
             }
+            float sbNow = currentBrightness();
             float adj = readAdj();
-            if (!learnAdjInit) { learnAdjInit = true; learnLastAdj = adj; learnPendAdj = adj; return; }
+            if (!learnAdjInit) {
+                learnAdjInit = true; learnLastAdj = adj; learnPendAdj = adj;
+                learnPendChanged = false;
+                learnLastSbSeen = sbNow;
+                learnQuietSince = System.currentTimeMillis();
+                return;
+            }
             long now = System.currentTimeMillis();
             if (Math.abs(adj - learnLastAdj) > 0.002f) {
                 learnLastAdj = adj;
                 learnPendAdj = adj;
                 learnPendAdjSince = now;
                 learnPendChanged = true;
+                learnDragPrevSb = learnLastSbSeen >= 0f ? learnLastSbSeen : sbNow;
+                learnDragTs = now;
+                learnTakeoverPending = true;
+                learnLastSbSeen = sbNow;
+                learnQuietSince = now;
                 return;
             }
-            if (!learnPendChanged) return;
-            if (Math.abs(adj - learnPendAdj) > 0.002f) {
-                learnPendAdj = adj; learnPendAdjSince = now; return;
+            if (LEARN_PAUSED) {
+                learnLastSbSeen = sbNow;
+                learnQuietSince = now;      // 暂停期间不算满意时长
+                learnPendChanged = false;
+                learnPendAdj = Float.NaN;
+                return;
             }
-            if (now - learnPendAdjSince < 4000L) return;
-            if (now - lastLearnWrite < 8000L) return;
-            Object abc = pickActive();
-            float lux = abc != null ? readLux(abc) : -1f;
-            if (lux < 0f) lux = lastLuxLogged;
-            if (lux <= 0f) { learnPendAdj = Float.NaN; return; }
-            float sb = currentBrightness();
-            if (sb < 0f) { learnPendAdj = Float.NaN; return; }
-            float base = savedCurve255(lux);
-            float tgt = clamp0255(sb);
-            lastLearnWrite = now;
-            learnPendAdj = Float.NaN;
-            learnPendChanged = false;
-            float[] smp = new float[]{now / 1000f, lux, base, tgt};
-            LEARN_SAMPLES.add(smp);
-            if (LEARN_SAMPLES.size() > 500) LEARN_SAMPLES.remove(0);
-            String pkg = AutoRuntime.FG_PKG == null ? "" : AutoRuntime.FG_PKG;
-            appendLearnSample(now, lux, base, tgt, pkg);
-            dbg("learn sample lux=" + lux + " base=" + base + " tgt=" + tgt + " adj=" + adj + " app=" + pkg);
+            if (learnPendChanged) {
+                if (Math.abs(adj - learnPendAdj) > 0.002f) {
+                    learnPendAdj = adj; learnPendAdjSince = now;
+                } else if (now - learnPendAdjSince >= 4000L && now - lastLearnWrite >= 8000L) {
+                    Object abc = pickActive();
+                    float lux = abc != null ? readLux(abc) : -1f;
+                    if (lux < 0f) lux = lastLuxLogged;
+                    if (lux > 0f && sbNow >= 0f && isScreenOn()) {
+                        float prev = learnDragPrevSb >= 0f ? learnDragPrevSb : sbNow;
+                        recordLearnSample(now, lux, clamp0255(prev), clamp0255(sbNow), fgPkg(), false);
+                        lastLearnWrite = now;
+                        learnQuietSince = now;
+                    }
+                    learnPendChanged = false;
+                    learnPendAdj = Float.NaN;
+                    triggerRecompute();   // 用刚记的样本重算并接管
+                }
+            }
+            // 满意样本：30 分钟没有新拖动、没有被记样本
+            if (learnQuietSince > 0L && now - learnQuietSince >= LEARN_SAT_MS && isScreenOn()) {
+                Object abc = pickActive();
+                float lux = abc != null ? readLux(abc) : -1f;
+                if (lux < 0f) lux = lastLuxLogged;
+                if (lux > 0f && sbNow >= 0f) {
+                    recordLearnSample(now, lux, clamp0255(sbNow), clamp0255(sbNow), fgPkg(), true);
+                    lastLearnWrite = now;
+                }
+                learnQuietSince = now;
+            }
+            learnLastSbSeen = sbNow;
         } catch (Throwable ignored) {}
+        return;
     }
 
     private static volatile float lastLuxLogged = -1f;
 
-    private static void appendLearnSample(long ts, float lux, float base, float tgt, String app) {
+    private static void appendLearnSample(long ts, float lux, float prev, float tgt, String app, boolean sat) {
         try {
             if (app == null) app = "";
             java.io.FileOutputStream o = new java.io.FileOutputStream(LEARN_CSV, true);
-            o.write((ts + "," + fmtNum(lux) + "," + fmtNum(base) + "," + fmtNum(tgt) + "," + app + "\n").getBytes("UTF-8"));
+            o.write((ts + "," + fmtNum(lux) + "," + fmtNum(prev) + "," + fmtNum(tgt) + ","
+                    + app + "," + (sat ? "s" : "m") + "\n").getBytes("UTF-8"));
             o.getFD().sync();
             o.close();
             try { Runtime.getRuntime().exec(new String[]{"chmod", "644", LEARN_CSV}).waitFor(); } catch (Throwable ignored) {}
         } catch (Throwable ignored) {}
+    }
+
+    // ---------- 学习模式 v2：核加权模型 ----------
+    private static class LearnEval {
+        float out, base, sw;
+        boolean fallback;
+        String[] hitLines = new String[6];
+        int hitCount = 0;
+        int totalHits = 0;
+    }
+
+    /**
+     * 算当前学习输出（0~255）：
+     *   权重 = K_lux(±0.5 十进位硬截断 + 高斯) × K_时刻(24h 环形 σ=1.5h) × K_星期(7 天环形 σ=1天)
+     *        × K_新旧(半衰期 14 天) × K_app(同 App ×1.3) × K_类型(满意样本 ×0.5)
+     *   路线：按当前小时的暗/亮两条锚线归类，样本与查询同路线才参与；
+     *   总权重 < 1.0 → 兜底首启快照曲线；否则输出 = Σw·tgt / Σw。
+     */
+    private static LearnEval evalLearn(float lux, long nowMs, String app) {
+        LearnEval r = new LearnEval();
+        float base = snapCurve255(lux);
+        r.base = base; r.out = base; r.fallback = true; r.sw = 0f;
+        if (lux <= 0f) return r;
+        ensureLearnAuxLoaded();
+        float hNow = hourFloatOf(nowMs);
+        int dNow = dowOf(nowMs);
+        int routeQ = routeOf(hNow, lux);
+        double nowSec = nowMs / 1000.0;
+        double lgNow = Math.log10(lux);
+        double sw = 0, sv = 0;
+        java.util.ArrayList<float[]> ord = new java.util.ArrayList<float[]>();
+        java.util.ArrayList<String> hitA = new java.util.ArrayList<String>();
+        int n = LEARN_SAMPLES.size();
+        for (int i = 0; i < n; i++) {
+            float[] s = LEARN_SAMPLES.get(i);
+            float sLux = s[1], sTgt = s[3];
+            int kind = (int) s[4];
+            if (sLux <= 0f || sTgt < 0f) continue;
+            double ageDays = (nowSec - s[0]) / 86400.0;
+            if (ageDays < 0) ageDays = 0;
+            if (ageDays > 30.0) continue;
+            double dLux = Math.abs(Math.log10(sLux) - lgNow);
+            if (dLux > 0.5) continue;   // 3 倍内，超了不要
+            long sMs = (long) (s[0] * 1000.0);
+            float hS = hourFloatOf(sMs);
+            if (routeQ >= 0) {
+                int rs = routeOf(hS, sLux);
+                if (rs >= 0 && rs != routeQ) continue;
+            }
+            double dh = Math.abs(hNow - hS);
+            if (dh > 12) dh = 24 - dh;
+            double wT = Math.exp(-0.5 * (dh / 1.5) * (dh / 1.5));
+            int dS = dowOf(sMs);
+            int dd = Math.abs(dNow - dS);
+            if (dd > 3) dd = 7 - dd;
+            double wW = Math.exp(-0.5 * (dd / 1.0) * (dd / 1.0));
+            double wAge = Math.pow(0.5, ageDays / LEARN_HALF_LIFE_DAYS);
+            double wLux = Math.exp(-0.5 * (dLux / 0.5) * (dLux / 0.5));
+            double wApp = 1.0;
+            if (app != null && app.length() > 0 && app.equals(learnAppOf(i))) wApp = 1.3;
+            double wKind = kind == 1 ? 0.5 : 1.0;
+            double w = wLux * wT * wW * wAge * wApp * wKind;
+            if (w <= 1e-4) continue;
+            sw += w;
+            sv += w * sTgt;
+            r.totalHits++;
+            ord.add(new float[]{(float) w, ord.size()});
+            hitA.add(sMs + "," + fmtNum(sLux) + "," + fmtNum(sTgt) + "," + fmtNum((float) w)
+                    + "," + learnAppOf(i) + "," + (kind == 1 ? "s" : "m"));
+        }
+        java.util.Collections.sort(ord, new java.util.Comparator<float[]>() {
+            public int compare(float[] a, float[] b) {
+                return a[0] < b[0] ? 1 : (a[0] > b[0] ? -1 : 0);
+            }
+        });
+        int hn = Math.min(6, ord.size());
+        for (int k = 0; k < hn; k++) r.hitLines[k] = hitA.get((int) ord.get(k)[1]);
+        r.hitCount = hn;
+        r.sw = (float) sw;
+        if (sw >= 1.0) {
+            r.out = clamp0255((float) (sv / sw));
+            r.fallback = false;
+        }
+        return r;
+    }
+
+    private static void writeLearnState(float lux, LearnEval r, long nowMs) {
+        if (nowMs - learnStateWrTs < 1000L) return;
+        learnStateWrTs = nowMs;
+        try {
+            StringBuilder sb = new StringBuilder();
+            sb.append("ts=").append(nowMs).append('\n');
+            sb.append("lux=").append(fmtNum(lux)).append('\n');
+            sb.append("out=").append(fmtNum(r.out)).append('\n');
+            sb.append("base=").append(fmtNum(r.base)).append('\n');
+            sb.append("fallback=").append(r.fallback ? 1 : 0).append('\n');
+            sb.append("sw=").append(fmtNum(r.sw)).append('\n');
+            sb.append("hits=").append(r.totalHits).append('\n');
+            for (int i = 0; i < r.hitCount; i++) sb.append("hit=").append(r.hitLines[i]).append('\n');
+            java.io.FileOutputStream o = new java.io.FileOutputStream(LEARN_STATE, false);
+            o.write(sb.toString().getBytes("UTF-8"));
+            o.close();
+            try { Runtime.getRuntime().exec(new String[]{"chmod", "644", LEARN_STATE}).waitFor(); } catch (Throwable ignored) {}
+        } catch (Throwable ignored) {}
+    }
+
+    /** 学习输出 0~255；拖动中（<4s）或非自动亮度返回 NaN 表示本轮不接管 */
+    private static float learnOutNow(Object abc, long nowMs) {
+        try {
+            if (readBrightnessMode() != 1) return Float.NaN;
+            if (nowMs - learnDragTs < 4000L) return Float.NaN;
+            float lux = abc != null ? readLux(abc) : -1f;
+            if (lux < 0f) lux = lastLuxLogged;
+            if (lux <= 0f) return Float.NaN;
+            LearnEval r = evalLearn(lux, nowMs, fgPkg());
+            writeLearnState(lux, r, nowMs);
+            return r.out;
+        } catch (Throwable t) { return Float.NaN; }
+    }
+
+    /** 学习模式完全替代：直接写 mScreenAutoBrightness 并下发（0~255 入） */
+    private static void learnForce(Object abc, float out255) {
+        try {
+            float out = clamp01(out255 / 255f);
+            XposedHelpers.setFloatField(abc, "mScreenAutoBrightness", out);
+            Object cb = XposedHelpers.getObjectField(abc, "mCallbacks");
+            if (cb != null) XposedHelpers.callMethod(cb, "updateBrightness");
+            lastOut255 = out255;
+            dbg("learn force out=" + fmtNum(out255));
+        } catch (Throwable t) { dbg("learn force fail " + t); }
     }
 
     /** 心跳：用文件落盘的方式证明 hook 真的跑过（LSPosed 自身日志不可靠） */
@@ -650,7 +963,12 @@ public class BrightnessHook implements IXposedHookLoadPackage {
 
     // ---------- PCHIP 曲线 ----------
     private static float evalCurve(float x) {
-        float[] xs = XS, ys = YS, ms = MS;
+        if (XS == null || YS == null || MS == null) return 0f;
+        return evalCurveArr(XS, YS, MS, x);
+    }
+
+    /** 通用 PCHIP 求值（给配置曲线 / 首启快照 / 系统原生曲线共用） */
+    private static float evalCurveArr(float[] xs, float[] ys, float[] ms, float x) {
         if (xs == null || ys == null || ms == null) return 0f;
         int n = xs.length;
         if (x <= xs[0]) return ys[0];
@@ -1041,11 +1359,14 @@ public class BrightnessHook implements IXposedHookLoadPackage {
         if (abc == null) { dbg("recompute: abc=null"); return; }
         ensureLearnLoaded();
         if (LEARN_ON) {
-            // 学习模式不控亮度：不写 mScreenAutoBrightness、不调 updateBrightness
+            // 学习模式 v2：自主动态学习并控亮度（完全替代）；拖动保护期 / 非自动亮度不接管
             try {
                 float luxL = readLux(abc);
                 if (luxL >= 0f) lastLuxLogged = luxL;
             } catch (Throwable ignored) {}
+            float outL = learnOutNow(abc, System.currentTimeMillis());
+            if (!Float.isNaN(outL)) learnForce(abc, outL);
+            else dbg("learn skip (drag or auto off)");
             return;
         }
         // 规则里可能把模块暂停，或者把亮度交还原生。这两种都不再写字段
@@ -1371,13 +1692,48 @@ public class BrightnessHook implements IXposedHookLoadPackage {
                             if (!watchAdjInit) { watchAdjInit = true; watchAdjLast = adjNow; }
                             else if (Math.abs(adjNow - watchAdjLast) > 0.002f) {
                                 watchAdjLast = adjNow;
+                                if (LEARN_ON) {
+                                    learnDragTs = System.currentTimeMillis();
+                                    learnTakeoverPending = true;
+                                }
                                 triggerRecompute();
                             }
                         } catch (Throwable ignored) {}
                         // 学习模式：观察用户手动调整并记样本（未开启时立即返回）
                         try { ensureLearnLoaded(); if (LEARN_ON) learnTick(); } catch (Throwable ignored) {}
+                        // 学习模式控亮度：每秒查一次，环境光（±5%）或分钟跨了才重算
+                        try {
+                            if (LEARN_ON) {
+                                long nowL = System.currentTimeMillis();
+                                java.util.Calendar calL = java.util.Calendar.getInstance();
+                                calL.setTimeInMillis(nowL);
+                                int minKey = calL.get(java.util.Calendar.HOUR_OF_DAY) * 60
+                                        + calL.get(java.util.Calendar.MINUTE);
+                                float lxL = readLux(abc);
+                                boolean luxChg = false;
+                                if (lxL >= 0f) {
+                                    if (learnEvalLux <= 0f) luxChg = true;
+                                    else {
+                                        float rt = lxL / learnEvalLux;
+                                        if (rt > 1.05f || rt < 0.95f) luxChg = true;
+                                    }
+                                }
+                                boolean due = (minKey != learnEvalMin || luxChg);
+                                if (learnTakeoverPending && nowL - learnDragTs >= 4000L) {
+                                    learnTakeoverPending = false;
+                                    due = true;   // 拖动结束满 4 秒 → 接管
+                                }
+                                if (due) {
+                                    learnEvalMin = minKey;
+                                    learnEvalLux = lxL;
+                                    triggerRecompute();
+                                }
+                            }
+                        } catch (Throwable ignored) {}
                         // 自动规则按需：没有启用中的规则 → 不采集状态、不评估
+                        // 学习模式期间：曲线/偏移/自动规则全部冻结（不评估、不切方案）
                         boolean autoChanged = false;
+                        if (!LEARN_ON) {
                         if (hasEnabledRules()) {
                             // 规则条件的状态采集（异常全吞，不影响主流程）
                             pollAutoState();
@@ -1450,6 +1806,7 @@ public class BrightnessHook implements IXposedHookLoadPackage {
                             dbg("watch reload changed confPath=" + confPath + " mtime=" + confMtime + " delta=" + HAS_DELTA + " curve=" + HAS_CURVE + " mode=" + (ABS?"abs":"delta"));
                             triggerRecompute();
                         }
+                        } // end !LEARN_ON
                         long now = System.currentTimeMillis();
                         if (now - lastHbTs > HB_INTERVAL_MS) {
                             lastHbTs = now;

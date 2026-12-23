@@ -329,12 +329,8 @@ public class CurveActivity extends Activity implements CurveView.Listener, Senso
         btnLearnPause = pill("暂停学习", false, new View.OnClickListener() {
             public void onClick(View v) { toggleLearnPause(); }
         });
-        Button bApply = pill("生成曲线", false, new View.OnClickListener() {
-            public void onClick(View v) { applyLearnCurveToEditor(); }
-        });
         addPill(lb, bInit, 1f);
         addPill(lb, btnLearnPause, 1f);
-        addPill(lb, bApply, 1f);
         learnBar = lb;
         root.addView(lb);
     }
@@ -1522,6 +1518,9 @@ refreshModeText();
     /** 主模式：0=曲线 1=偏移 2=自动 3=学习 */
     private static final int MODE_CURVE = 0, MODE_DELTA = 1, MODE_AUTO = 2, MODE_LEARN = 3;    private static final String LEARN_CONF = "/data/system/brightness_learn.conf";
     private static final String LEARN_CSV = "/data/system/brightness_learn.csv";
+    private static final String LEARN_ROUTE = "/data/system/brightness_learn_route.conf";
+    private static final String LEARN_STATE = "/data/system/brightness_learn_state.txt";
+    private static final String SNAP_SYS = "/data/system/brightness_snapshot.conf";
     /** 学习模式：是否已把「开启」写进 hook 配置（进入学习模式时写 enabled=1，退出写 0） */
     private long learnReloadTs = 0L;
     private float[] luxLowCache = null, luxHighCache = null;
@@ -1640,6 +1639,7 @@ refreshModeText();
 
     private void refreshLearnPauseBtn() {
         if (btnLearnPause != null) btnLearnPause.setText(learnPaused ? "继续学习" : "暂停学习");
+        if (learnView != null) learnView.setPaused(learnPaused);
     }
 
     private void toggleLearnPause() {
@@ -1653,7 +1653,7 @@ refreshModeText();
     private void confirmLearnInit() {
         new AlertDialog.Builder(this)
                 .setTitle("初始化学习")
-                .setMessage("清空所有学习记录，重新开始学习？\n\n（当前已学到的偏移会被清空，学习曲线回到保存曲线）")
+                .setMessage("清空所有学习记录，重新开始学习？\n\n（学习样本清空，输出回退到首启快照曲线）")
                 .setPositiveButton("初始化", new DialogInterface.OnClickListener() {
                     public void onClick(DialogInterface d, int w) {
                         new Thread(new Runnable() {
@@ -1677,220 +1677,147 @@ refreshModeText();
                 .show();
     }
 
-    /** 读历史 samples.csv 计算每小时暗/亮两条 lux 平均值（二聚类） */
-    private void loadLuxLines(final float[][] pts, final Runnable onDone) {
-        if (luxLowCache != null && System.currentTimeMillis() - luxLinesTs < 60000L) {
-            if (learnView != null) learnView.setData(pts, luxLowCache, luxHighCache);
-            if (onDone != null) onDone.run();
-            return;
+    /** 读历史 samples.csv 算每小时暗/亮两条 lux 锚线（二聚类；9.13 起只给 hook 的路线判定用） */
+    private float[][] computeLuxAnchors() {
+        float[] low = new float[24], high = new float[24];
+        for (int i = 0; i < 24; i++) { low[i] = Float.NaN; high[i] = Float.NaN; }
+        try {
+            java.io.File f = SampleService.sampleFile(CurveActivity.this);
+            if (f.exists()) {
+                BufferedReader br = new BufferedReader(new FileReader(f));
+                String l;
+                java.util.ArrayList<java.util.ArrayList<Float>> bl =
+                        new java.util.ArrayList<java.util.ArrayList<Float>>();
+                for (int i = 0; i < 24; i++) bl.add(new java.util.ArrayList<Float>());
+                while ((l = br.readLine()) != null) {
+                    String[] q = l.split(",");
+                    if (q.length < 4) continue;
+                    try {
+                        float lx = Float.parseFloat(q[0]);
+                        int md = Integer.parseInt(q[2].trim());
+                        long ts = Long.parseLong(q[3].trim());
+                        if (md != 1 || lx <= 0f) continue;
+                        java.util.Calendar cal = java.util.Calendar.getInstance();
+                        cal.setTimeInMillis(ts);
+                        int h = cal.get(java.util.Calendar.HOUR_OF_DAY);
+                        bl.get(h).add((float) Math.log10(lx));
+                    } catch (Throwable ignored) {}
+                }
+                br.close();
+                for (int h = 0; h < 24; h++) {
+                    java.util.ArrayList<Float> a = bl.get(h);
+                    if (a.size() < 200) continue;
+                    java.util.Collections.sort(a);
+                    float lo = a.get(a.size() / 4), hi = a.get(a.size() * 3 / 4);
+                    for (int it = 0; it < 20; it++) {
+                        double s0 = 0, s1 = 0; int c0 = 0, c1 = 0;
+                        for (int k = 0; k < a.size(); k++) {
+                            float v = a.get(k);
+                            if (Math.abs(v - lo) <= Math.abs(v - hi)) { s0 += v; c0++; }
+                            else { s1 += v; c1++; }
+                        }
+                        if (c0 == 0 || c1 == 0) break;
+                        float nlo = (float) (s0 / c0), nhi = (float) (s1 / c1);
+                        if (Math.abs(nlo - lo) < 1e-5f && Math.abs(nhi - hi) < 1e-5f) { lo = nlo; hi = nhi; break; }
+                        lo = nlo; hi = nhi;
+                    }
+                    low[h] = (float) Math.pow(10, lo);
+                    high[h] = (float) Math.pow(10, hi);
+                }
+            }
+        } catch (Throwable ignored) {}
+        return new float[][]{low, high};
+    }
+
+    /** 把每小时两条 lux 锚线写给 hook（/data/system/brightness_learn_route.conf，60 秒缓存） */
+    private void refreshLearnAnchors() {
+        if (luxLowCache != null && System.currentTimeMillis() - luxLinesTs < 60000L) return;
+        float[][] lh = computeLuxAnchors();
+        luxLowCache = lh[0]; luxHighCache = lh[1];
+        luxLinesTs = System.currentTimeMillis();
+        StringBuilder sb = new StringBuilder("# learn route anchors: hour,low,high\n");
+        for (int h = 0; h < 24; h++) {
+            float lo = luxLowCache[h], hi = luxHighCache[h];
+            sb.append(h).append(',');
+            sb.append(Float.isNaN(lo) || lo <= 0f ? "-1" : trim(lo)).append(',');
+            sb.append(Float.isNaN(hi) || hi <= 0f ? "-1" : trim(hi)).append('\n');
         }
+        writeRoot(LEARN_ROUTE, sb.toString());
+    }
+
+    /** 读 hook 写回的当前学习状态（推算亮度 / 原机曲线 / 命中样本 / 回退提示） */
+    private void loadLearnData() {
         new Thread(new Runnable() {
             public void run() {
-                final float[] low = new float[24], high = new float[24];
-                for (int i = 0; i < 24; i++) { low[i] = Float.NaN; high[i] = Float.NaN; }
-                try {
-                    java.io.File f = SampleService.sampleFile(CurveActivity.this);
-                    if (f.exists()) {
-                        BufferedReader br = new BufferedReader(new FileReader(f));
-                        String l;
-                        java.util.ArrayList<java.util.ArrayList<Float>> bl =
-                                new java.util.ArrayList<java.util.ArrayList<Float>>();
-                        for (int i = 0; i < 24; i++) bl.add(new java.util.ArrayList<Float>());
-                        while ((l = br.readLine()) != null) {
-                            String[] q = l.split(",");
-                            if (q.length < 4) continue;
-                            try {
-                                float lx = Float.parseFloat(q[0]);
-                                int md = Integer.parseInt(q[2].trim());
-                                long ts = Long.parseLong(q[3].trim());
-                                if (md != 1 || lx <= 0f) continue;
-                                java.util.Calendar cal = java.util.Calendar.getInstance();
-                                cal.setTimeInMillis(ts);
-                                int h = cal.get(java.util.Calendar.HOUR_OF_DAY);
-                                bl.get(h).add((float) Math.log10(lx));
-                            } catch (Throwable ignored) {}
-                        }
-                        br.close();
-                        for (int h = 0; h < 24; h++) {
-                            java.util.ArrayList<Float> a = bl.get(h);
-                            if (a.size() < 200) continue;
-                            java.util.Collections.sort(a);
-                            float lo = a.get(a.size() / 4), hi = a.get(a.size() * 3 / 4);
-                            for (int it = 0; it < 20; it++) {
-                                double s0 = 0, s1 = 0; int c0 = 0, c1 = 0;
-                                for (int k = 0; k < a.size(); k++) {
-                                    float v = a.get(k);
-                                    if (Math.abs(v - lo) <= Math.abs(v - hi)) { s0 += v; c0++; }
-                                    else { s1 += v; c1++; }
-                                }
-                                if (c0 == 0 || c1 == 0) break;
-                                float nlo = (float) (s0 / c0), nhi = (float) (s1 / c1);
-                                if (Math.abs(nlo - lo) < 1e-5f && Math.abs(nhi - hi) < 1e-5f) { lo = nlo; hi = nhi; break; }
-                                lo = nlo; hi = nhi;
-                            }
-                            low[h] = (float) Math.pow(10, lo);
-                            high[h] = (float) Math.pow(10, hi);
-                        }
-                    }
-                } catch (Throwable ignored) {}
-                luxLowCache = low; luxHighCache = high;
-                luxLinesTs = System.currentTimeMillis();
+                try { refreshLearnAnchors(); } catch (Throwable ignored) {}
+                String text = runRoot("cat " + LEARN_STATE + " 2>/dev/null");
+                final LearnView.State st = parseLearnState(text);
                 ui.post(new Runnable() {
                     public void run() {
-                        if (learnView != null) learnView.setData(pts, low, high);
-                        if (onDone != null) onDone.run();
+                        if (mode() != MODE_LEARN) return;
+                        if (learnView != null) learnView.setState(st);
                     }
                 });
             }
         }).start();
     }
 
-    /** 读学习样本 + 计算学习曲线，喂给 CurveView */
-    private void loadLearnData() {
+    private LearnView.State parseLearnState(String text) {
+        if (text == null) return null;
+        LearnView.State st = new LearnView.State();
+        java.util.ArrayList<LearnView.Hit> hits = new java.util.ArrayList<LearnView.Hit>();
+        int total = 0;
+        for (String line : text.split("\n")) {
+            line = line.trim();
+            if (line.length() == 0) continue;
+            int eq = line.indexOf('=');
+            if (eq <= 0) continue;
+            String k = line.substring(0, eq).trim();
+            String v = line.substring(eq + 1).trim();
+            try {
+                if ("ts".equals(k)) st.ts = Long.parseLong(v);
+                else if ("lux".equals(k)) st.lux = Float.parseFloat(v);
+                else if ("out".equals(k)) st.out = Float.parseFloat(v);
+                else if ("base".equals(k)) st.base = Float.parseFloat(v);
+                else if ("sw".equals(k)) st.sw = Float.parseFloat(v);
+                else if ("fallback".equals(k)) st.fallback = "1".equals(v);
+                else if ("hits".equals(k)) total = Integer.parseInt(v);
+                else if ("hit".equals(k)) {
+                    String[] p = v.split(",");
+                    if (p.length >= 6) {
+                        LearnView.Hit h = new LearnView.Hit();
+                        h.ts = Long.parseLong(p[0].trim());
+                        h.lux = Float.parseFloat(p[1].trim());
+                        h.tgt = Float.parseFloat(p[2].trim());
+                        h.w = Float.parseFloat(p[3].trim());
+                        h.app = p[4].trim();
+                        h.sat = "s".equalsIgnoreCase(p[5].trim());
+                        hits.add(h);
+                    }
+                }
+            } catch (Throwable ignored) {}
+        }
+        st.hits = hits.toArray(new LearnView.Hit[0]);
+        st.hitsTotal = total > 0 ? total : st.hits.length;
+        if (st.ts <= 0L) return null;
+        return st;
+    }
+
+    /** 把 App 里的首启快照导出给 hook（hook 读不到 App 私有目录）：/data/system/brightness_snapshot.conf */
+    private void ensureSnapshotExport() {
         new Thread(new Runnable() {
             public void run() {
-                String text = runRoot("cat " + LEARN_CSV + " 2>/dev/null");
-                final float[][] pts = parseLearnCsv(text);
-                ui.post(new Runnable() {
-                    public void run() {
-                        if (mode() != MODE_LEARN) return;
-                        applyLearnToView(pts);
-                    }
-                });
+                try {
+                    float[][] pts = readSnapshotPoints();
+                    if (pts == null || pts[0].length < 2) return;
+                    String body = "# system curve snapshot\npoints=" + ptsStr(pts[0], pts[1]) + "\n";
+                    writeRoot(SNAP_SYS, body);
+                } catch (Throwable ignored) {}
             }
         }).start();
     }
 
     private int mode() { return mainMode; }
-
-    /** 解析 learn.csv → [n][4]: ts, lux, base, tgt */
-    private float[][] parseLearnCsv(String text) {
-        if (text == null) return new float[0][];
-        String[] lines = text.split("\n");
-        java.util.ArrayList<float[]> out = new java.util.ArrayList<float[]>();
-        for (int i = 0; i < lines.length; i++) {
-            String l = lines[i].trim();
-            if (l.length() == 0) continue;
-            String[] p = l.split(",");
-            if (p.length < 4) continue;
-            try {
-                out.add(new float[]{Float.parseFloat(p[0]), Float.parseFloat(p[1]),
-                        Float.parseFloat(p[2]), Float.parseFloat(p[3])});
-            } catch (Throwable ignored) {}
-        }
-        int n = out.size();
-        float[][] r = new float[n][];
-        for (int i = 0; i < n; i++) r[i] = out.get(i);
-        return r;
-    }
-
-    /** 学习图：时间×lux 散点（颜色=亮度）+ 两条平均 lux 线 */
-    private void applyLearnToView(float[][] pts) {
-        loadLuxLines(pts, null);
-        if (cv == null) return;
-        int n = pts.length;
-        float[] pl = new float[n], pt = new float[n];
-        for (int i = 0; i < n; i++) { pl[i] = pts[i][1]; pt[i] = pts[i][3]; }
-        cv.setLearnPoints(pl, pt);
-        // 学习曲线：24 点对数采样
-        float lm = cv.getLuxMax() > 0 ? cv.getLuxMax() : 4095.9f;
-        int N = 24;
-        float[] cx2 = new float[N], cy2 = new float[N];
-        long now = System.currentTimeMillis();
-        for (int i = 0; i < N; i++) {
-            float lx = (float) Math.pow(10, (Math.log10(lm)) * i / (N - 1));
-            cx2[i] = lx;
-            double sw = 0, sd = 0;
-            float lg = (float) Math.log10(Math.max(0.1f, lx));
-            for (int j = 0; j < n; j++) {
-                float sLux = pts[j][1];
-                if (sLux <= 0f) continue;
-                float d = Math.abs((float) Math.log10(sLux) - lg);
-                if (d > 0.7f) continue;
-                double ageDays = (now - (long) pts[j][0]) / 86400000.0;
-                double w = Math.exp(-d * 2.0) * Math.exp(-ageDays / 14.0);
-                sw += w;
-                sd += w * (pts[j][3] - pts[j][2]);
-            }
-            float base = savedBaseAt(lx);
-            float v = sw > 1e-6 ? base + (float) (sd / sw) : base;
-            cy2[i] = Math.max(0f, Math.min(255f, v));
-        }
-        cv.setLearnCurve(cx2, cy2);
-    }
-
-    /**
-     * 学习模式闭环：把学习图右下角的橙色「学习曲线」写成当前模式的编辑曲线。
-     * 曲线模式=直接写绝对值；偏移模式=写偏移量（学习曲线-基底）。
-     * 写完留在编辑器里（未保存），用户可再手调后点「保存应用」。
-     */
-    private void applyLearnCurveToEditor() {
-        try {
-            float lm = cv.getLuxMax() > 0 ? cv.getLuxMax() : 4095.9f;
-            int N = 12;
-            float[] xs = new float[N], ys = new float[N];
-            long now = System.currentTimeMillis();
-            float[][] pts = new float[LEARN_CACHE_N][];
-            int n = collectLearnPts(pts);
-            if (n <= 0) { toast("还没有学习样本"); return; }
-            for (int i = 0; i < N; i++) {
-                float lx = (float) Math.pow(10, (Math.log10(lm)) * i / (N - 1));
-                xs[i] = lx;
-                double sw = 0, sd = 0;
-                float lg = (float) Math.log10(Math.max(0.1f, lx));
-                for (int j = 0; j < n; j++) {
-                    float sLux = pts[j][1];
-                    if (sLux <= 0f) continue;
-                    float d = Math.abs((float) Math.log10(sLux) - lg);
-                    if (d > 0.7f) continue;
-                    double ageDays = (now - (long) pts[j][0]) / 86400000.0;
-                    double w = Math.exp(-d * 2.0) * Math.exp(-ageDays / 14.0);
-                    sw += w;
-                    sd += w * (pts[j][3] - pts[j][2]);
-                }
-                float base = savedBaseAt(lx);
-                float v = sw > 1e-6 ? base + (float) (sd / sw) : base;
-                ys[i] = Math.max(0f, Math.min(255f, v));
-            }
-            // 写进编辑器（按当前模式）：setPoints 存的 ys 在 delta 模式下是偏移量
-            boolean delta = cv.isDelta();
-            float[] ex = new float[N], ey = new float[N];
-            for (int i = 0; i < N; i++) {
-                ex[i] = xs[i];
-                ey[i] = delta ? (ys[i] - savedBaseAt(xs[i])) : ys[i];
-            }
-            cv.setPoints(ex, ey);
-            toast("已按学习结果生成编辑曲线，确认后点「保存应用」");
-            setMainMode(delta ? MODE_DELTA : MODE_CURVE);
-        } catch (Throwable t) { toast("生成失败: " + t); }
-    }
-
-    /** 收集学习样本到 pts，返回条数（LEARN_CACHE 常驻内存避免重复读文件） */
-    private int LEARN_CACHE_N = 512;
-    private float[][] learnCache = null;
-    private long learnCacheTs = 0L;
-    private int collectLearnPts(float[][] out) {
-        if (learnCache == null || System.currentTimeMillis() - learnCacheTs > 5000L) {
-            String text = runRoot("cat " + LEARN_CSV + " 2>/dev/null");
-            learnCache = parseLearnCsv(text);
-            learnCacheTs = System.currentTimeMillis();
-        }
-        int n = Math.min(learnCache.length, out.length);
-        for (int i = 0; i < n; i++) out[i] = learnCache[i];
-        return n;
-    }
-
-    /** 保存曲线在某 lux 的亮度（基底） */
-    private float savedBaseAt(float lx) {
-        if (savedIsDelta) {
-            float sv = cv.savedAt(lx);
-            return sv;
-        }
-        if (savedAbsX != null && savedAbsY != null && savedAbsX.length >= 2) {
-            return interpPoints(savedAbsX, savedAbsY, lx);
-        }
-        return 0f;
-    }
 
     /** 切换主模式（曲线/偏移/自动/学习） */
     private void setMainMode(int m) {
@@ -4047,11 +3974,7 @@ refreshModeText();
         float l = lux >= 0 ? lux : 0f;
         String[] vals;
         if (cv.isLearnMode()) {
-            names = new String[]{"保存曲线", "学习曲线", "当前亮度"};
-            cols = new int[]{0xFF7A8699, 0xFF5B9DFF, 0xFFFFC65C};
-            marks = new String[]{"┈", "━", "┈"};
-            float now = cv.readSysBright();
-            vals = new String[]{num(savedBaseAt(l)), num(cv.learnCurveAt(l)), now >= 0f ? num(now) : "--"};
+            return;   // 学习模式 v2 图例已隐藏，不再显示旧的学习曲线图例
         } else if (cv.isDelta()) {
             names = new String[]{"已偏移度数", "原机亮度", "预期亮度", "当前亮度"};
             cols  = new int[]{0xFF8C6BFF, 0xFF7A8699, 0xFF4FD1C5, 0xFFFFC65C};
@@ -4168,7 +4091,7 @@ refreshModeText();
         // 学习模式不执行任何方案：hook 只观察记录、不写亮度（系统原生自动亮度在跑），
         // 所以这里不能显示「方案名 执行中」，改显示学习状态
         if (mainMode == MODE_LEARN) {
-            tvRunningTag.setText(learnPaused ? "学习暂停 不控亮度" : "学习中 不控亮度");
+            tvRunningTag.setText(learnPaused ? "学习暂停 保持输出" : "学习模式 执行中");
             return;
         }
         // 优先显示方案名；没有方案名时回退显示模式名
@@ -4364,6 +4287,7 @@ refreshModeText();
             sm.registerListener(this, light, SensorManager.SENSOR_DELAY_NORMAL);
         }
         reloadSamples();
+        ensureSnapshotExport();
         ui.removeCallbacks(refreshTick);
         ui.postDelayed(refreshTick, 3000L);
         // 只在进入界面时恢复一次上次的主模式（onResume 每次回前台都会跑）
