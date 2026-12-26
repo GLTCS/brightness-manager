@@ -9,6 +9,7 @@
 ## 当前状态
 
 - 2026-12-19：9.10 发布完成。已提代码到 GitHub `c274985d`，打了 tag `v9.10` 和 Release（附 APK 217,957 B，md5 867356ec…），`config/latest.json` 指向 9.10/versionCode 100；本机已安装 9.10 并同步了 LSPosed 库的 apk_path（需重启 framework 才加载新 hook）。
+- 2026-12-26（新会话接管入口）：本机在跑 **9.13（v127，md5 938d29da…）**，hook 已实际运行；远端 main `77087b8edc`；最新 Release 仍 v9.12u。**完整现状/设计/坑/待办见 `会话梳理_20261226.md`（一页总览）**。
 
 ## 关键决定
 
